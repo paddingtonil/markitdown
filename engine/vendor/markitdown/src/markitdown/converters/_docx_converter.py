@@ -120,6 +120,9 @@ class DocxConverter(HtmlConverter):
         if image_adapter is not None:
             html_result = image_adapter.replace_images(html_result)
 
+        # Word seldom marks a header row, so mammoth emits only <td> cells;
+        # without inference markdownify puts an empty header row above them.
+        kwargs.setdefault("table_infer_header", True)
         return self._html_converter.convert_string(html_result, **kwargs)
 
     def _image_to_html(

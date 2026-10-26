@@ -154,6 +154,14 @@ class Check:
         return FIXTURES_DIR / self.fixture
 
 
+# A letter with vowel points standing alone before more Hebrew: the first
+# piece of a pointed word split apart (`נִ פְ עַל` for `נִפְעַל`). Same
+# pattern as `_SPLIT_POINTED_WORD_PATTERN` in the driver.
+SPLIT_POINTED_WORD = (
+    r"(?<![\u05d0-\u05ea\ufb1d-\ufb4f\u0591-\u05c7])[\u05d0-\u05ea\ufb1d-\ufb4f]"
+    r"[\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7]+ (?=[\u05d0-\u05ea\ufb1d-\ufb4f])"
+)
+
 CHECKS: list[Check] = [
     Check(
         name="Curriculum PDF (86pp) -- mirrored headings/TOC, majority-vote fix",
@@ -265,11 +273,10 @@ CHECKS: list[Check] = [
         external_path="/path/to/your/science-booklet.pdf",
         # Before the glyph-name fix this document came out as 313 violations
         # (8.9 per 1,000) of Hebrew letters mixed with ASCII punctuation.
-        # Measured baseline on the current code. It rose from 57 when niqqud
-        # was put back on its letters: the counter splits a pointed word at
-        # each mark, so `מִינְיוּם` (17 times) yields a "word" `ינ`; the
-        # abbreviation סמ"ק, no longer mirrored, accounts for 3 more.
-        max_violations=73,
+        # Measured baseline on the current code. It was 73 while the counter
+        # split a pointed word at each mark (`מִינְיוּם` gave a "word" `ינ`);
+        # it now reads letters only.
+        max_violations=21,
         min_hebrew_fraction=0.5,
         # Its Hebrew subset fonts carry a ToUnicode map built from the
         # character codes (33 -> "!", 48 -> "0" ...) while the glyph names
@@ -286,6 +293,10 @@ CHECKS: list[Check] = [
             # A bullet that used to sit on a line of its own, above `.לאפיין …`
             # with the period at the front: now one list item, period last.
             "- לאפיין סוגים שונים של סלעים וקרקעות על פי תכונותיהם.",
+            # Pointed words whole, marks on their letters: `ַבּ רְזֶל` before.
+            "בַּרְזֶל: 700 ק\"ג",
+            # Numbered questions that had been taken for a table of fragments.
+            "1. מַה הייתה מטרת ניסוי החִלחול?\n2. מַה היו הגורמים הקבועים בניסוי?",
         ],
         # One typeface family exported by a second tool spells its glyph
         # names differently (`samech`, `final_mem`), so exactly the samekh and
@@ -300,6 +311,8 @@ CHECKS: list[Check] = [
             # printed lines on top of each other, a list number among them,
             # and a digit in the middle of that is not this bug.
             r"[א-ת]{3,}[0-9](?![0-9A-Za-zא-ת])",
+            # 160 lines had pointed words split apart (`נְ חֹ ֶשׁת`).
+            SPLIT_POINTED_WORD,
         ],
         # Also pins the "Needs review" gate: this document used to trip it,
         # and a regression of the font fix would trip it again.
@@ -427,6 +440,78 @@ CHECKS: list[Check] = [
         # 1,000 on this correct text, against a threshold of 5.
         must_contain=['קראו את בראשית פרק א\', פס\' א\'–ה\', ועיינו בפירוש רש"י שבעמ\' 12.'],
         must_not_warn=["orthography violations"],
+        expect_needs_confirmation=False,
+    ),
+    Check(
+        name="Word table without a marked header row -- first row is the header, cell paragraphs kept apart",
+        synthetic_fixture="hebrew_word_table.docx",
+        # Word rarely marks a header row, so mammoth emits only <td> cells and
+        # markdownify put an empty header row above the real one. Paragraphs
+        # inside a cell were run together with two spaces.
+        must_contain=[
+            "| קריטריון | פירוט |  |\n| --- | --- | --- |",
+            "| מסלול חייו | נולד בירושלים<br>למד בכדורי |  |",
+        ],
+        must_not_contain=["|  |  |  |"],
+        expect_needs_confirmation=False,
+        min_length=50,
+    ),
+    Check(
+        name="Chrome-printed pointed Hebrew -- vowel points must not split words",
+        # Printed from hebrew_pointed_chrome_prose.html by headless Chrome
+        # (`--headless=new --no-pdf-header-footer --print-to-pdf=...`).
+        # Chrome draws each vowel point as a glyph of its own with no width,
+        # and the gap after it read as a space: `נִ פְ עַל`. Before the fix the
+        # page also came out as a table of such fragments. It has no table,
+        # so it covers the choice against the whole-document pdfminer pass,
+        # which splits these words as well.
+        synthetic_fixture="hebrew_pointed_chrome_prose.pdf",
+        must_contain=[
+            "הַבִּנְיָן פָּעַל הוּא הַבִּנְיָן הַקַּל. דָּנִי שָׁמַר עַל הַכֶּלֶב, וְהַכֶּלֶב נִשְׁמַר הֵיטֵב.",
+            "בַּבִּנְיָן פִּעֵל יֵשׁ דָּגֵשׁ חָזָק בָּאוֹת הָאֶמְצָעִית: סִדֵּר, שִׁלֵּם, סִפֵּר.",
+            # Holam on its own letter, not the next one (`תִּרְקדֹ`).
+            "הֵם לוֹמְדִים, שׁוֹמְרִים וְרוֹקְדִים. אֲנִי אֶשְׁמֹר, אַתָּה תִּרְקֹד, הִיא תִּלְמַד.",
+        ],
+        must_not_match=[SPLIT_POINTED_WORD],
+        must_not_warn=["niqqud", "hit an internal error"],
+        expect_needs_confirmation=False,
+        min_length=100,
+    ),
+    Check(
+        name="Chrome-printed table ruled one cell at a time -- read as a table",
+        # Printed the same way from hebrew_pointed_chrome_ruled_table.html: an
+        # HTML table whose cells have only a bottom border, so the PDF has no
+        # upright line at all and `find_tables` sees no grid. Each cell's two
+        # lines must keep their order, and a yod's dagesh must stay on the yod
+        # (`הַנְּטִיָהּ`).
+        synthetic_fixture="hebrew_pointed_chrome_ruled_table.pdf",
+        must_contain=[
+            "| בניין | עבר       | הווה      | עתיד      |\n| ----- | --------- | --------- | --------- |",
+            "| פָּעַל   | שָׁמַר רָקַד   | שׁוֹמֵר רוֹקֵד | יִשְׁמֹר יִרְקֹד |",
+            "הַנְּטִיָּה שֶׁל הַפֹּעַל",
+        ],
+        must_not_match=[SPLIT_POINTED_WORD],
+        expect_needs_confirmation=False,
+        min_length=100,
+    ),
+    Check(
+        name="Binyanim reference sheet -- Chrome-printed 8-column table and a two-column box",
+        # A teacher's one-page sheet, referenced in place. The original report:
+        # every table row came out as one line of all eight columns, every
+        # pointed word in pieces, and the two-column box below interleaved
+        # line by line. A row pins the table, its cells and the holam and
+        # shuruk (`יִשְׁמרֹ`, `הו-ּ`); the box must be read one column at a time.
+        external_path="/path/to/your/binyanim-sheet.pdf",
+        min_hebrew_fraction=0.5,
+        must_contain=[
+            "| פָּעַל (קַל)           | פעיל (או תיאור מצב)        | 3 אותיות שורש בלבד בעבר (ללא תחיליות וללא דגש תבניתי). תנועת וֹ בהווה (פּוֹעֵל).              | שָׁמַר רָקַד לָמַד       | שׁוֹמֵר רוֹקֵד לוֹמֵד            | יִשְׁמֹר יִרְקֹד יִלְמַד    | שְׁמֹר! רְקֹד! לְמַד!           | לִשְׁמֹר לִרְקֹד לִלְמֹד        |",
+            "| הֻפְעַל               | סביל מוחלט של הִפְעִיל        | תחילית הֻ- / הוּ- בעבר, תחילית מֻ- בהווה, יֻ- בעתיד. אין ציווי ואין שם פועל!                  | הֻדְלַק הֻזְמַן הֻקְלַט    | מֻדְלָק מֻזְמָן מֻקְלָט            | יֻדְלַק יֻזְמַן יֻקְלַט    | — (אין ציווי לסביל)      | — (אין שם פועל לסביל) |",
+            "זוגות הבניינים (פעיל מול סביל) ותופעות חשובות\n- פָּעַל (פעיל) ↔ נִפְעַל (סביל):",
+            "איך מזהים בניין של כל פועל ב-3 צעדים פשוטים?\nצעד 1",
+        ],
+        # Not SPLIT_POINTED_WORD: the sheet names the vowel `וֹ` on its own.
+        # The driver's gate counts lines, and five would trip it.
+        must_not_warn=["niqqud", "hit an internal error"],
         expect_needs_confirmation=False,
     ),
     Check(

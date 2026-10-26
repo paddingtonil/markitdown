@@ -4,7 +4,6 @@ import markdownify
 from typing import Any, Optional
 from urllib.parse import quote, urlparse, urlunparse
 
-
 _PERCENT_ENCODED_OCTET = re.compile(r"%[0-9A-Fa-f]{2}")
 
 
@@ -20,6 +19,11 @@ def _quote_path_preserving_percent_encoded_octets(path: str) -> str:
 
     parts.append(quote(path[last_end:]))
     return "".join(parts)
+
+
+def _in_table_cell(kwargs: dict) -> bool:
+    parent_tags = kwargs.get("parent_tags") or ()
+    return ("td" in parent_tags or "th" in parent_tags) and "_noformat" not in parent_tags
 
 
 class _CustomMarkdownify(markdownify.MarkdownConverter):
@@ -170,6 +174,29 @@ class _CustomMarkdownify(markdownify.MarkdownConverter):
         if not text:
             return ""
         return f"{prefix}<u>{text}</u>{suffix}"
+
+    def convert_p(self, el: Any, text: str, *args, **kwargs) -> str:
+        """Inside a table cell, end the paragraph with a newline that
+        convert_td turns into <br>; markdownify would end it with a space."""
+        if _in_table_cell(kwargs):
+            text = text.strip()
+            return "\n%s\n" % text if text else ""
+        return super().convert_p(el, text, *args, **kwargs)  # type: ignore
+
+    def convert_br(self, el: Any, text: str, *args, **kwargs) -> str:
+        if _in_table_cell(kwargs):
+            return "\n" + text
+        return super().convert_br(el, text, *args, **kwargs)  # type: ignore
+
+    def convert_td(self, el: Any, text: str, *args, **kwargs) -> str:
+        """Same as usual, but paragraphs and line breaks inside the cell are
+        kept apart as <br> instead of being run together with spaces."""
+        text = re.sub(r"\s*\n\s*", "<br>", text.strip())
+        return super().convert_td(el, text, *args, **kwargs)  # type: ignore
+
+    def convert_th(self, el: Any, text: str, *args, **kwargs) -> str:
+        text = re.sub(r"\s*\n\s*", "<br>", text.strip())
+        return super().convert_th(el, text, *args, **kwargs)  # type: ignore
 
     def convert_strike(self, el: Any, text: str, *args, **kwargs) -> str:
         """Obsolete <strike> is still in the wild; treat it like <s>/<del>."""

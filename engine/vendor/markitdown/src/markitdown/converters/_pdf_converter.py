@@ -180,9 +180,23 @@ def _resolve_deferred_tables(markdown: str) -> str:
 _FINAL_TO_REGULAR = {"ם": "מ", "ן": "נ", "ף": "פ", "ץ": "צ", "ך": "כ"}
 
 
+def _hebrew_letters_only(text: str) -> str:
+    """
+    `text` without vowel points, and with each letter drawn together with its
+    dagesh as one presentation form (`בּ`, `וֹ`) as the plain letter. Points
+    and those forms both split a word for `_HEBREW_WORD_PATTERN`, and the
+    piece before the split looks like a word ending in a non-final letter:
+    `מִינְיוּם` yielded a "word" `ינ`, which counted as a violation in a
+    correctly extracted textbook.
+    """
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn"
+    )
+
+
 def _hebrew_orthography_violations(text: str) -> int:
     violations = 0
-    for match in _HEBREW_WORD_PATTERN.finditer(text):
+    for match in _HEBREW_WORD_PATTERN.finditer(_hebrew_letters_only(text)):
         word = match.group(0)
         last_idx = len(word) - 1
         for i, ch in enumerate(word):
@@ -252,8 +266,25 @@ def _hebrew_common_word_hits(text: str) -> int:
     return hits
 
 
-def _hebrew_line_score(line: str) -> tuple[int, int]:
-    return (_hebrew_orthography_violations(line), -_hebrew_common_word_hits(line))
+def _hebrew_line_score(line: str, swapped: bool = False) -> tuple[int, int]:
+    """
+    How wrong a line looks, judged on its letters alone (see
+    `_hebrew_letters_only`). Read with its points, `הפוֹסְפָטים` was `הפ`,
+    `ס`, ..., which tied it with its mirror image on one violation each and
+    left a textbook line mirrored; and `אֵילו` was not found among the
+    common words.
+
+    Except for a reading with lamed and mem swapped (`swapped`), whose common
+    words are matched on the line as it is. Unpointed, a swapped pointed word
+    can be a common one that the points say it is not: `פִּעֵם` (`פִּעֵל`
+    swapped) matched `פעם`, and so did five more, which swapped six letters
+    of a grammar sheet. Turning a line round keeps its letters, so the flip
+    has no such risk.
+    """
+    return (
+        _hebrew_orthography_violations(line),
+        -_hebrew_common_word_hits(line if swapped else _hebrew_letters_only(line)),
+    )
 
 
 def _unbalanced_brackets(lines: Any) -> int:
@@ -375,16 +406,39 @@ def _visual_to_logical(
 # the word. A word that starts with a mark is the sign of it, and then every
 # mark in that word is one letter early. Decided word by word: on one real
 # line `וּמטבע` was already right while `ְונשים` beside it was not.
+#
+# A letter here includes the presentation forms some fonts draw a letter
+# with its dagesh as (`בּ` is U+FB31 in a textbook's font). Without them, the
+# patah after that `בּ` looked like a mark starting a word, and the whole
+# word's marks were moved one letter on (`בּרַזְלֶ` for `בַּרְזֶל`).
 _HEBREW_MARKS = "\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7"
+_HEBREW_LETTER_RANGES = "א-ת\ufb1d-\ufb4f"
 _MARK_INITIAL_WORD_RE = re.compile(
-    r"(?<![א-ת" + _HEBREW_MARKS + r"])[" + _HEBREW_MARKS + r"]+[א-ת][א-ת" + _HEBREW_MARKS + r"]*"
+    r"(?<![" + _HEBREW_LETTER_RANGES + _HEBREW_MARKS + r"])[" + _HEBREW_MARKS + r"]+"
+    r"[" + _HEBREW_LETTER_RANGES + r"][" + _HEBREW_LETTER_RANGES + _HEBREW_MARKS + r"]*"
 )
-_MARKS_BEFORE_LETTER_RE = re.compile(r"([" + _HEBREW_MARKS + r"]+)([א-ת])")
+_MARKS_BEFORE_LETTER_RE = re.compile(
+    r"([" + _HEBREW_MARKS + r"]+)([" + _HEBREW_LETTER_RANGES + r"])"
+)
+_HEBREW_MARK_RE = re.compile("[" + _HEBREW_MARKS + "]")
+_HEBREW_LETTER_RE = re.compile("[" + _HEBREW_LETTER_RANGES + "]")
+# Marks drawn at their letter's top left corner, with the one letter they
+# are drawn on instead (see `_snap_marks_to_letters`): holam, sin dot.
+_LEFT_CORNER_MARKS = {"\u05b9": "ו", "\u05c2": "ש"}
+
+
+# Two or more marks on one letter. Turning a line round reverses them too,
+# and `בִּ` came out with its dagesh before its hiriq: it looks the same, but
+# searching the text for the word as typed no longer finds it.
+_MARK_STACK_RE = re.compile("[" + _HEBREW_MARKS + "]{2,}")
 
 
 def _reattach_hebrew_marks(line: str) -> str:
-    return _MARK_INITIAL_WORD_RE.sub(
+    line = _MARK_INITIAL_WORD_RE.sub(
         lambda m: _MARKS_BEFORE_LETTER_RE.sub(r"\2\1", m.group(0)), line
+    )
+    return _MARK_STACK_RE.sub(
+        lambda m: "".join(sorted(m.group(0), key=unicodedata.combining)), line
     )
 
 
@@ -630,7 +684,7 @@ def _fix_hebrew_extraction(
         candidates = _hebrew_line_candidates(line, rtl_context)
         original_score = _hebrew_line_score(line)
         is_decisive = any(
-            _hebrew_line_score(c) != original_score for c, _f, _s in candidates
+            _hebrew_line_score(c, s) != original_score for c, _f, s in candidates
         )
         if is_decisive:
             unswapped_flipped = next(
@@ -643,7 +697,7 @@ def _fix_hebrew_extraction(
                 is_decisive = False
         if is_decisive:
             best_text, flipped, swapped = min(
-                candidates, key=lambda c: _hebrew_line_score(c[0])
+                candidates, key=lambda c: _hebrew_line_score(c[0], c[2])
             )
             decided.append(best_text)
             was_flipped.append(flipped)
@@ -655,9 +709,9 @@ def _fix_hebrew_extraction(
             # every other line was flipped. A weak verdict still votes (on a
             # page of short labels there is nothing else), but gives way to
             # the page's majority when it turns out to disagree with it.
-            best_score = _hebrew_line_score(best_text)
+            best_score = _hebrew_line_score(best_text, swapped)
             runner_up = min(
-                _hebrew_line_score(c)
+                _hebrew_line_score(c, s)
                 for c, f, s in candidates
                 if (f, s) != (flipped, swapped)
             )
@@ -1329,6 +1383,85 @@ def _mark_list_tabs(page: Any) -> None:
             tab["text"] = "•"
 
 
+def _snap_marks_to_letters(page: Any) -> None:
+    """
+    Gives each zero-width vowel point its letter's box, in place, so that
+    position-based extraction keeps the word in one piece.
+
+    Chrome (Skia) writes every niqqud mark as a separate glyph with no width,
+    placed where it is drawn, inside its letter. Ordered by position it still
+    follows its letter, but the gap from the mark to the next letter is most
+    of a letter wide, and a gap that size reads as a space: `נִפְעַל` came
+    out as `נִ פְ עַל`. Spanning its letter and starting just before it, the
+    mark leaves no gap and sorts right in front of the letter, which is where
+    a right-to-left line read off the page needs it: turned round, the line
+    has the mark after its letter. Behind the letter, the mark came out of
+    the turn one letter early, and `_reattach_hebrew_marks` only catches that
+    in a word that then starts with a mark (`רֹוֵקד` for `רוֹקֵד` does not).
+    Snapping the mark to the letter's far end was also tried and failed on
+    bold text, whose letter boxes overlap: the mark landed behind the next
+    letter (`הִסְַּתֵּדר`).
+
+    Most marks are drawn inside their letter. Two are drawn at its top left
+    corner and can reach into the next letter: holam (except on a vav, where
+    it sits on the vav) and the sin dot (except on a shin). One of those in
+    the right half of another letter belongs to the letter on its right
+    (`יִשְׁמרֹ` for `יִשְׁמֹר`). A dagesh is drawn in the left half of its
+    letter, except in a letter too narrow to hold it, a vav (the shuruk) or
+    a yod, where it is drawn just left of the letter: in the right quarter of
+    the letter beside it, it belongs to the letter on its right (`להתנסותּ`
+    for `להתנסוּת`, `הַנְּטִיָהּ` for `הַנְּטִיָּה`; measured on three documents,
+    a letter's own dagesh sat at most halfway across it, these at 90%). Over
+    a space or bracket, it is caught by the last rule, that a mark on no
+    letter at all belongs to the nearest letter on its right, if that is less
+    than a letter away (`הו-ּ` for `הוּ-`). Any other mark is left where it is.
+    """
+    marks = [
+        c
+        for c in page.chars
+        if c["x1"] - c["x0"] < 0.1 and _HEBREW_MARK_RE.fullmatch(c["text"])
+    ]
+    if not marks:
+        return
+    letters_by_row: dict[int, list[dict]] = {}
+    for c in page.chars:
+        if _HEBREW_LETTER_RE.fullmatch(c["text"]) and c["x1"] - c["x0"] >= 0.1:
+            letters_by_row.setdefault(round(c["top"] / 4), []).append(c)
+    for mark in marks:
+        row = round(mark["top"] / 4)
+        same_line = [
+            letter
+            for near in (row - 1, row, row + 1)
+            for letter in letters_by_row.get(near, ())
+            if letter["top"] < mark["bottom"] and letter["bottom"] > mark["top"]
+        ]
+        x = mark["x0"]
+        hosts = [letter for letter in same_line if letter["x0"] < x < letter["x1"]]
+        on_right = sorted(
+            (letter for letter in same_line if letter["x0"] >= x), key=lambda c: c["x0"]
+        )
+        base = None
+        if len(hosts) == 1:
+            host = hosts[0]
+            beside = (
+                on_right[0] if on_right and on_right[0]["x0"] - host["x1"] < 1.0 else None
+            )
+            own_letter = _LEFT_CORNER_MARKS.get(mark["text"])
+            across = (x - host["x0"]) / (host["x1"] - host["x0"])
+            if beside is not None and (
+                (own_letter is not None and host["text"] != own_letter and across > 0.5)
+                or (mark["text"] == "\u05bc" and across > 0.75)
+            ):
+                base = beside
+            else:
+                base = host
+        elif not hosts and on_right and on_right[0]["x0"] - x < 0.6 * mark["size"]:
+            base = on_right[0]
+        if base is not None:
+            mark["x0"] = base["x0"] - 0.01
+            mark["x1"] = base["x1"]
+
+
 def _drop_overlapped_spaces(page: Any) -> Any:
     """
     Returns the page without space characters that sit inside another
@@ -1680,17 +1813,126 @@ def _markdown_table_from_cells(rows: list[list[str | None]]) -> str:
     num_cols = max(len(row) for row in rows)
     raw = [
         [
-            _strip_pua((row[i] or "").strip()).replace("\n", " ") if i < len(row) else ""
+            _strip_pua((row[i] or "").strip()).split("\n") if i < len(row) else [""]
             for i in range(num_cols)
         ]
         for row in rows
     ]
-    flat = [cell for row in raw for cell in row]
-    # Per-line tidy only: one cell per line, so lines must not be merged.
+    # Each line of a cell is fixed as a line of its own and the lines are
+    # joined afterwards: joined first, a two-line cell was turned round as a
+    # whole and came out with its lines in reverse order.
+    flat = [line for row in raw for cell in row for line in cell]
+    # Per-line tidy only: lines must not be merged.
     fixed_flat = _fix_hebrew_extraction("\n".join(flat), tidy=True).split("\n")
     fixed_it = iter(fixed_flat)
-    cleaned = [[next(fixed_it) for _ in range(num_cols)] for _ in raw]
+    cleaned = [
+        [" ".join(next(fixed_it) for _ in cell).strip() for cell in row] for row in raw
+    ]
     return _defer_table(cleaned)
+
+
+def _find_rule_segment_grids(page: Any) -> list[tuple[list[float], list[float]]]:
+    """
+    Finds tables whose only borders are horizontal rules drawn one cell at a
+    time, as (column edges, row edges).
+
+    A browser printing an HTML table with a bottom border on each cell (and
+    a background on the header cells) draws no vertical line at all, so
+    `find_tables` sees no grid; but each rule is a row of rectangles laid end
+    to end, and where one ends and the next begins is a column edge. Rules
+    of several rows that break at the same places are one table: its column
+    edges are those break points, its row edges the rules' heights, plus the
+    top and bottom of any cell background with the same breaks (that is how
+    the header row's top edge is known). Found on a Chrome-printed Hebrew
+    grammar sheet that converted as interleaved lines of all eight columns.
+    The first row of a table with neither a top border nor a header
+    background has no edge to find and stays outside the table.
+    """
+    # Only rules on the page itself: a page's drawing can reach past its
+    # visible box, and cropping a table found out there raises.
+    page_x0, page_top, page_x1, page_bottom = page.bbox
+    by_height: dict[float, list[tuple[float, float]]] = {}
+    for rect in page.rects:
+        if not (
+            page_x0 <= rect["x0"] and rect["x1"] <= page_x1
+            and page_top <= rect["top"] and rect["bottom"] <= page_bottom
+        ):
+            continue
+        width = rect["x1"] - rect["x0"]
+        height = rect["bottom"] - rect["top"]
+        if width < 10:
+            continue
+        edges = [rect["top"]] if height <= 3 else [rect["top"], rect["bottom"]]
+        for y in edges:
+            by_height.setdefault(round(y), []).append((rect["x0"], rect["x1"]))
+
+    # Each height's runs of end-to-end segments, keyed by where they break.
+    grids: dict[tuple[float, ...], list[float]] = {}
+    for y, spans in sorted(by_height.items()):
+        spans.sort()
+        run = [spans[0]]
+        for span in spans[1:] + [(float("inf"), float("inf"))]:
+            if abs(span[0] - run[-1][1]) <= 1.0:
+                run.append(span)
+                continue
+            if len(run) >= 2:
+                breaks = tuple([run[0][0]] + [right for _, right in run])
+                key = next(
+                    (
+                        known
+                        for known in grids
+                        if len(known) == len(breaks)
+                        and all(abs(a - b) <= 1.0 for a, b in zip(known, breaks))
+                    ),
+                    breaks,
+                )
+                grids.setdefault(key, []).append(y)
+            run = [span]
+
+    # Upright rules. A table drawn with them is a bordered table, which
+    # `find_tables` reads (or declines on purpose); only the borderless
+    # kind is for this function. Its rules come one cell at a time too, so
+    # without this check it took over the rubric matrices of a curriculum
+    # document and the grids of a math worksheet, losing digits.
+    upright = [
+        (obj["x0"], obj["top"], obj["bottom"])
+        for obj in page.rects + page.lines
+        if obj["x1"] - obj["x0"] <= 3 and obj["bottom"] - obj["top"] >= 5
+    ]
+
+    found = []
+    for columns, heights in grids.items():
+        rows: list[float] = []
+        for y in heights:
+            if not rows or y - rows[-1] > 3:
+                rows.append(y)
+        if len(rows) < 3:
+            continue
+        if any(
+            columns[0] - 2 <= x <= columns[-1] + 2 and top < rows[-1] and bottom > rows[0]
+            for x, top, bottom in upright
+        ):
+            continue
+        found.append((list(columns), rows))
+    return found
+
+
+def _extract_layout_box_text(page: Any, columns: list[float], top: float, bottom: float) -> str:
+    """
+    The text of a ruled box that holds side-by-side columns of running text
+    rather than a table (a heading and a single body row), one column after
+    the other in the page's reading order.
+    """
+    blocks = []
+    for left, right in zip(columns, columns[1:]):
+        region = page.crop((left, top, right, bottom))
+        text = _fix_hebrew_page_text(_strip_pua(_extract_banded_region_text(region)))
+        if text:
+            blocks.append(text)
+    box_text = "".join(c["text"] for c in page.crop((columns[0], top, columns[-1], bottom)).chars)
+    if _is_hebrew_dominant(box_text):
+        blocks.reverse()
+    return "\n\n".join(blocks)
 
 
 def _extract_page_with_line_tables(page: Any) -> str | None:
@@ -1719,6 +1961,7 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
         tables = page.find_tables()
     except Exception:
         return None
+    grids = _find_rule_segment_grids(page)
 
     # Only trust tables with genuine row/column structure -- a single
     # row or column is more likely a stray rect than an actual table.
@@ -1747,32 +1990,58 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
             newline_counts += [
                 cell.count("\n") for row in data for cell in row if cell
             ]
-    if not found:
-        return None
     if newline_counts:
         avg_newlines = sum(newline_counts) / len(newline_counts)
         if avg_newlines > 1.0 or max(newline_counts) > 5:
-            return None
+            found = []
+
+    # (top, bottom, the box's text) for each table, in page order.
+    boxes: list[tuple[float, float, str]] = []
+    for columns, rows in grids:
+        if len(rows) <= 3:
+            # A heading row over a single row of text: columns of prose in
+            # a box, not a table.
+            text = _extract_layout_box_text(page, columns, rows[0], rows[-1])
+        else:
+            settings = {
+                "vertical_strategy": "explicit",
+                "explicit_vertical_lines": columns,
+                "horizontal_strategy": "explicit",
+                "explicit_horizontal_lines": rows,
+            }
+            try:
+                grid_tables = page.find_tables(settings)
+            except Exception:
+                continue
+            if not grid_tables:
+                continue
+            text = _markdown_table_from_cells(grid_tables[0].extract())
+        boxes.append((rows[0], rows[-1], text))
+    grid_spans = [(top, bottom) for top, bottom, _ in boxes]
+    for table, data in found:
+        top, bottom = table.bbox[1], table.bbox[3]
+        if not any(top < span_bottom and bottom > span_top for span_top, span_bottom in grid_spans):
+            boxes.append((top, bottom, _markdown_table_from_cells(data)))
+    if not boxes:
+        return None
 
     # Uses `page.bbox` rather than literal 0/page.height for the same
     # reason as `_detect_row_bands` -- a page whose CropBox origin isn't
     # at y=0 would otherwise crop out of bounds and raise, silently
     # downgrading the whole document via the caller's broad fallback.
     page_x0, page_top, page_x1, page_bottom = page.bbox
-    found.sort(key=lambda item: item[0].bbox[1])
+    boxes.sort(key=lambda box: box[0])
     segments: list[str] = []
     cursor = page_top
-    for table, data in found:
-        top = table.bbox[1]
+    for top, bottom, box_text in boxes:
         if top > cursor + 2:
             region = page.crop((page_x0, cursor, page_x1, top))
             text = _fix_hebrew_page_text(_strip_pua(_extract_banded_region_text(region)))
             if text:
                 segments.append(text)
-        md_table = _markdown_table_from_cells(data)
-        if md_table:
-            segments.append(md_table)
-        cursor = max(cursor, table.bbox[3])
+        if box_text:
+            segments.append(box_text)
+        cursor = max(cursor, bottom)
 
     if cursor < page_bottom - 2:
         region = page.crop((page_x0, cursor, page_x1, page_bottom))
@@ -2166,6 +2435,19 @@ def _extract_tables_from_words(page: Any) -> list[list[list[str]]]:
     return [table_rows]
 
 
+# A pointed letter standing alone before more Hebrew: the first piece of a
+# word that extraction split after a vowel point (`נִ פְ עַל`). Real text has
+# few one-letter pointed words; `convert_driver.py` measures the same thing.
+_SPLIT_POINTED_WORD_RE = re.compile(
+    "(?<![" + _HEBREW_LETTER_RANGES + _HEBREW_MARKS + "])[" + _HEBREW_LETTER_RANGES + "]"
+    "[" + _HEBREW_MARKS + "]+ (?=[" + _HEBREW_LETTER_RANGES + "])"
+)
+
+
+def _split_pointed_word_count(text: str) -> int:
+    return len(_SPLIT_POINTED_WORD_RE.findall(text))
+
+
 def _non_blank_line_count(text: str) -> int:
     return sum(1 for line in text.split("\n") if line.strip())
 
@@ -2249,6 +2531,7 @@ class PdfConverter(DocumentConverter):
                     page = raw_page
                     try:
                         _mark_list_tabs(raw_page)
+                        _snap_marks_to_letters(raw_page)
                         page = _drop_overlapped_spaces(raw_page)
                         _page_letter_counts[:] = _letter_counts(
                             "".join(c["text"] for c in page.chars)
@@ -2316,7 +2599,10 @@ class PdfConverter(DocumentConverter):
             #   separately comes out of it one or two words to a line (a
             #   3-page document became 1,062 lines instead of 130). Nothing
             #   about such a file says so in advance, so the two results are
-            #   compared: far more lines for the same text means fragments.
+            #   compared: far more lines for the same text means fragments;
+            # - pdfminer splits pointed words. It reads a gap after each
+            #   zero-width vowel point as a space (`נִ פְ עַל`), which the
+            #   per-page text no longer does (`_snap_marks_to_letters`).
             markdown_chunks = [
                 chunk
                 for chunk in map(_resolve_deferred_tables, markdown_chunks)
@@ -2329,6 +2615,8 @@ class PdfConverter(DocumentConverter):
                     _strip_pua(pdfminer.high_level.extract_text(pdf_bytes))
                 )
                 if _non_blank_line_count(markdown) > 1.5 * _non_blank_line_count(
+                    page_markdown
+                ) or _split_pointed_word_count(markdown) > _split_pointed_word_count(
                     page_markdown
                 ):
                     markdown = page_markdown

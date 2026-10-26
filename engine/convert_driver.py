@@ -189,6 +189,30 @@ def _reversed_bracket_lines(markdown: str) -> list[str]:
     return reversed_lines
 
 
+# A pointed word split apart: a letter with vowel points standing alone before
+# more Hebrew, `נִ פְ עַל` for `נִפְעַל`. Extraction reads the gap after a
+# zero-width vowel point as a space (Chrome-printed PDFs draw every point that
+# way), and the text then reads as fragments without tripping anything else.
+#
+# Measured (2026-10-26) before the fix in `_pdf_converter.py`
+# (`_snap_marks_to_letters`): 35 such lines in a one-page grammar sheet and
+# 160 in a science textbook; after it, 0 to 2 in every document (a real
+# one-letter word such as `וֹ` matches too). The threshold sits between them.
+_SPLIT_POINTED_WORD_PATTERN = re.compile(
+    "(?<![\u05d0-\u05ea\ufb1d-\ufb4f\u0591-\u05c7])[\u05d0-\u05ea\ufb1d-\ufb4f]"
+    "[\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7]+ (?=[\u05d0-\u05ea\ufb1d-\ufb4f])"
+)
+_SPLIT_POINTED_WORD_LINE_THRESHOLD = 5
+
+
+def _split_pointed_word_lines(markdown: str) -> list[str]:
+    return [
+        line
+        for line in markdown.splitlines()
+        if _SPLIT_POINTED_WORD_PATTERN.search(line)
+    ]
+
+
 # Unicode block for Hebrew (letters, points, punctuation).
 _HEBREW_BLOCK_START = 0x0590
 _HEBREW_BLOCK_END = 0x05FF
@@ -254,7 +278,9 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
     symbol standing where a Hebrew letter should be (the rate cannot see
     those; see `_HEBREW_SYMBOL_SUBSTITUTION_PATTERN`), or several Hebrew
     lines with their brackets back to front (mixed-direction lines put
-    together in the wrong order; see `_reversed_bracket_lines`), or OCR output that
+    together in the wrong order; see `_reversed_bracket_lines`), or several
+    lines with pointed words split into pieces (see
+    `_SPLIT_POINTED_WORD_PATTERN`), or OCR output that
     does not read as text (`ocr_derived`: the PDF had no text layer and the
     text was read from page images; see `_OCR_WORDLIKE_PATTERN`). There is no automatic
     correction available for that case (the two engines available on this
@@ -325,6 +351,17 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             f"front (for example: \"{example}\") -- a sign that lines mixing "
             "Hebrew with English words or numbers were put together in the "
             "wrong order. Please review the output before relying on it."
+        )
+
+    split_words = _split_pointed_word_lines(markdown)
+    if len(split_words) >= _SPLIT_POINTED_WORD_LINE_THRESHOLD:
+        needs_confirmation = True
+        example = split_words[0].strip()[:80]
+        warnings.append(
+            f"{len(split_words)} lines have words with vowel points (niqqud) split "
+            f"into pieces (for example: \"{example}\") -- the letters are all "
+            "there, but words are broken by spaces. Please review the output "
+            "before relying on it."
         )
 
     if ocr_derived:
