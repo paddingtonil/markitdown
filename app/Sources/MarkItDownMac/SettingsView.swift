@@ -15,12 +15,13 @@ struct SettingsView: View {
 
             saveLocationCard
             clearOnQuitCard
+            diagnosticsCard
             statusRow
 
             Spacer(minLength: 0)
         }
         .padding(24)
-        .frame(width: 460, height: 380, alignment: .topLeading)
+        .frame(width: 460, height: 500, alignment: .topLeading)
         .background(DS.Color.bg)
     }
 
@@ -78,6 +79,42 @@ struct SettingsView: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.white))
+    }
+
+    private var diagnosticsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Keep a private problem log")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DS.Color.text)
+                    Text("Notes which conversions went wrong (file type, size range, kind of problem, engines used) so the app can be improved without you sending files. Never file names or text. Stays on this Mac.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DS.Color.neutral700)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Toggle("", isOn: $settings.diagnosticsEnabled)
+                    .labelsHidden()
+                    .toggleStyle(PillToggleStyle())
+            }
+            Button("Show log in Finder") { revealDiagnosticsLog() }
+                .buttonStyle(SecondaryPillButtonStyle())
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color.white))
+    }
+
+    private func revealDiagnosticsLog() {
+        let log = AppSettings.diagnosticsLogURL
+        if FileManager.default.fileExists(atPath: log.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([log])
+        } else {
+            let folder = log.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(folder)
+        }
     }
 
     private var statusRow: some View {

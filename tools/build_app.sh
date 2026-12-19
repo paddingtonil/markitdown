@@ -61,6 +61,12 @@ cp "$BUILT_EXECUTABLE" "$MACOS_DIR/$EXECUTABLE_NAME"
 # contained) and the driver script into Resources.
 cp -RL "$BUILD_DIR/python-runtime" "$RESOURCES_DIR/python-runtime"
 cp "$PROJECT_ROOT/engine/convert_driver.py" "$RESOURCES_DIR/convert_driver.py"
+cp "$PROJECT_ROOT/engine/web_import.py" "$RESOURCES_DIR/web_import.py"
+cp "$PROJECT_ROOT/engine/diagnostics.py" "$RESOURCES_DIR/diagnostics.py"
+cp "$PROJECT_ROOT/engine/completeness.py" "$RESOURCES_DIR/completeness.py"
+cp "$PROJECT_ROOT/engine/font_learning.py" "$RESOURCES_DIR/font_learning.py"
+cp "$PROJECT_ROOT/engine/pdf_extras.py" "$RESOURCES_DIR/pdf_extras.py"
+cp "$PROJECT_ROOT/engine/image_export.py" "$RESOURCES_DIR/image_export.py"
 
 # Bundle the pre-downloaded docling/Hugging Face model cache (built by
 # build_python_runtime.sh) so the app never needs network access to fetch
@@ -70,6 +76,15 @@ if [[ -d "$BUILD_DIR/hf-cache" ]]; then
 else
     echo "ERROR: expected model cache at $BUILD_DIR/hf-cache (produced by build_python_runtime.sh) but it's missing." >&2
     exit 1
+fi
+
+# Bundle Indra OCR's weights (the engine itself is inside python-runtime). Not
+# fatal when missing: the driver then simply has no OCR fallback for Hebrew
+# scans and flags them for review as before. See _locate_indra_model_dir().
+if [[ -d "$BUILD_DIR/indra-models" ]]; then
+    cp -RL "$BUILD_DIR/indra-models" "$RESOURCES_DIR/indra-models"
+else
+    echo "WARNING: $BUILD_DIR/indra-models is missing; the app will not be able to OCR scanned Hebrew." >&2
 fi
 
 # Bundle SPM resources (the Caprasimo display font, app icon source)

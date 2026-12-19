@@ -10,6 +10,7 @@ final class AppSettings: ObservableObject {
     private enum Keys {
         static let defaultSaveLocation = "defaultSaveLocationPath"
         static let clearQueueOnQuit = "clearQueueOnQuit"
+        static let diagnosticsEnabled = "diagnosticsEnabled"
     }
 
     /// Absolute path to the folder "Save all" and Settings pre-fill as the
@@ -30,6 +31,22 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    /// Whether conversions that go wrong are noted in a local, content-free
+    /// log (file type, size class, kinds of problem, engines used -- never
+    /// names or text; see engine/diagnostics.py). On by default; it never
+    /// leaves this Mac. `ConversionService` reads the same key.
+    @Published var diagnosticsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(diagnosticsEnabled, forKey: Keys.diagnosticsEnabled)
+        }
+    }
+
+    /// Where `engine/diagnostics.py` writes by default.
+    static var diagnosticsLogURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/MarkItDownMac/diagnostics.jsonl")
+    }
+
     static let bundledExtrasCount = 8
     static let bundledExtrasDescription = "Bundled Python 3.12 · markitdown with \(bundledExtrasCount) extras"
 
@@ -41,6 +58,10 @@ final class AppSettings: ObservableObject {
             let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             defaultSaveLocationPath = downloads?.path ?? NSHomeDirectory()
         }
+
+        diagnosticsEnabled = defaults.object(forKey: Keys.diagnosticsEnabled) == nil
+            ? true
+            : defaults.bool(forKey: Keys.diagnosticsEnabled)
 
         if defaults.object(forKey: Keys.clearQueueOnQuit) != nil {
             clearQueueOnQuit = defaults.bool(forKey: Keys.clearQueueOnQuit)

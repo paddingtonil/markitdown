@@ -45,7 +45,7 @@ swift run --package-path app
 ./tools/install_app.sh --no-build   # install the existing build/MarkItDown.app
 ```
 
-There is no auto-updater (the app is offline by design): an update means rebuilding and re-running this script. The app's version is `SHORT_VERSION` in `tools/build_app.sh` (currently 0.2.0); the build number (commit count) and the commit hash, with `-dirty` if tracked files had uncommitted changes, are written to `Info.plist` (`CFBundleVersion`, `MarkItDownGitCommit`), so Finder's Get Info shows which build is installed. Build from a clean tree to get a hash without `-dirty`. The bundle is self-contained (own Python, converters and Docling models), so it does not depend on this project folder once installed.
+There is no auto-updater (the app is offline by design; the one exception is the opt-in **Import a website** feature, see below): an update means rebuilding and re-running this script. The app's version is `SHORT_VERSION` in `tools/build_app.sh` (currently 0.2.0); the build number (commit count) and the commit hash, with `-dirty` if tracked files had uncommitted changes, are written to `Info.plist` (`CFBundleVersion`, `MarkItDownGitCommit`), so Finder's Get Info shows which build is installed. Build from a clean tree to get a hash without `-dirty`. The bundle is self-contained (own Python, converters and Docling models), so it does not depend on this project folder once installed.
 
 `build_app.sh` deletes `build/MarkItDown.app` before re-creating it, so a failed build leaves no working app there. The installed copy is protected from that: the script verifies the new bundle (executable, driver, valid code signature, the bundled Python can import the converters, model cache present), copies it to a hidden staging path next to the destination, verifies the copy, then swaps it in, keeping the previous version until the swap is verified and restoring it if not. It refuses to proceed if the app is still running. Set `INSTALL_DIR=$HOME/Applications` if `/Applications` is not writable.
 
@@ -81,7 +81,7 @@ The Hebrew-violation check uses a *rate* (violations per 1,000 Hebrew letters) r
 
 **Abbreviations are left out of the rate.** The counter splits a word at a gershayim or geresh, so the stem of `תנ"ך` or `עמ'` reads as a word ending in the regular form of a letter that has a final form: one violation each, on correct text. A generated Bible-lesson worksheet (681 Hebrew letters, nine such abbreviations) read 13.2 per 1,000 and landed in `.needsReview`. The driver now subtracts those stems (`_HEBREW_ABBREVIATION_STEM_PATTERN`) from the count it uses for the rate; the counter itself is untouched, because it also decides line direction in `_pdf_converter.py`. On the seven real documents this changes little (0.23 to 1.78 per 1,000 instead of 0.31 to 1.78; they held 0 to 14 such stems each), so the worksheet is the evidence that it matters, not they. The gate keeps its sensitivity: the same documents with every line mirrored read 75 to 92 per 1,000 before and after. That mirrored worksheet is now a standing positive check in the regression suite (`tests/synthetic_fixtures/hebrew_mirrored_lines.txt`), confirmed to fail when the rate gate is disabled.
 
-**A scanned Hebrew PDF has no Hebrew letters for either check to look at.** With no text layer the Hebrew-fraction sample finds no letters, the file is routed to `docling`, and its OCR (which reads Latin and Chinese script only) returns noise such as `UUUILIO ¿LXI XU LALOA`; that used to be delivered as a clean conversion. So when the text came from `docling` *and* the sample of the text layer found fewer than 200 letters, the driver measures how much of the output reads as words: of the tokens containing a letter, the share that is a lowercase or Capitalised ASCII word (`_ocr_wordlike_fraction`). Below 0.3 the file lands in `.needsReview` with a message saying the app cannot read scanned Hebrew. Measured on two generated one-page scans (`tests/synthetic_fixtures/`): 0.00 for the Hebrew page, 0.95 for the English one. Those are clean renders, not real scans, so the threshold is a judgement inside a wide gap, not a fitted value; a scan in any other script the OCR cannot read (Russian, Arabic) is flagged the same way, which is correct. Readable OCR output gets no extra warning. Actually converting scanned Hebrew needs a Hebrew OCR engine, which the app does not have.
+**A scanned Hebrew PDF has no Hebrew letters for either check to look at.** With no text layer the Hebrew-fraction sample finds no letters, the file is routed to `docling`, and its OCR (which reads Latin and Chinese script only) returns noise such as `UUUILIO ¿LXI XU LALOA`; that used to be delivered as a clean conversion. So when the text came from `docling` *and* the sample of the text layer found fewer than 200 letters, the driver measures how much of the output reads as words: of the tokens containing a letter, the share that is a lowercase or Capitalised ASCII word (`_ocr_wordlike_fraction`). Below 0.3 the file lands in `.needsReview` with a message saying the app cannot read scanned Hebrew. Measured on two generated one-page scans (`tests/synthetic_fixtures/`): 0.00 for the Hebrew page, 0.95 for the English one. Those are clean renders, not real scans, so the threshold is a judgement inside a wide gap, not a fitted value; a scan in any other script the OCR cannot read (Russian, Arabic) is flagged the same way, which is correct. Readable OCR output gets no extra warning. Actually converting scanned Hebrew needs a Hebrew OCR engine: see "Last-resort OCR for Hebrew: Indra" below.
 
 **Short text files in Windows-1255.** markitdown decodes `.txt`/`.md`/`.csv` by statistical charset detection, which needs more text than a short file has: a 26-byte Hebrew file came out as Cyrillic (`їьхэ Ґхьэ`), with no warning, because Windows-1251 and Windows-1255 keep their letters in the same byte range. `_detect_legacy_hebrew_charset` in the driver now checks first whether the Windows-1255 reading is plausible Hebrew (every byte defined, non-ASCII characters nearly all Hebrew and not glued to Latin letters, no vowel point without a letter before it, final-form letters almost never mid-word) and only then passes that charset to markitdown. Valid UTF-8, files with a byte-order mark and UTF-16 are never touched. Checked on 18 short samples: seven Hebrew ones accepted, and Russian, French, German, Greek and Arabic ones in their own legacy encodings all rejected. Files inside a ZIP do not go through this.
 
@@ -196,6 +196,62 @@ Known limits, not fully addressed:
 - **Map/diagram label text is a fundamentally different, harder problem** and is not fixed by this: place-name labels scattered across a map graphic are a genuinely 2D layout (not a column), and extracting them in any coherent reading order isn't a column-detection problem — it would need real spatial clustering or OCR. Expect scrambled fragments (occasionally including a duplicated label) around map pages even with this fix in place.
 - **A rare native-library crash** (a `recursive_mutex lock failed` abort inside a C dependency, not Python-catchable) was observed on the 128-page guidebook PDF at roughly a 1-in-7 rate across repeated test runs, seemingly pre-existing flakiness unrelated to this specific fix's logic (not reproduced on any single-column document). The app already handles a crashed conversion the same as any other failure — it shows as a failed card with a working Retry button, and retrying has so far always succeeded.
 
+### Building the document: furniture, callouts, turned pages, contents
+
+Reading order alone does not make a document; these steps (all in
+`_pdf_converter.py`, all deterministic, none needs a network) decide what a
+page's pieces are before they become Markdown:
+
+- **Turned pages.** A page whose text is at least 90% sideways (a wide table
+  laid on a portrait sheet) is re-read as if the file had asked for it to be
+  turned (`_stand_page_upright`), so lines, columns and tables work as on any
+  page. Before, such pages lost their words or fell back to OCR.
+- **Furniture.** A side label that stands on a third of the pages of a long
+  document (at least 8 pages) and a printed page number (the page's sequence
+  number plus a constant, at least four pages agreeing) are removed; the
+  completeness check ignores them too. A short document keeps its label (the
+  year in a margin is information).
+- **Callouts.** Tilted sticky notes (`_lift_tilted_notes`) and shaded boxes
+  (`_lift_shaded_boxes`: a filled shape of 5-30% of the page with text set
+  inside it, one or two per page) are taken off the page and written as their
+  own quotes (`> **Title**` then the text), after the page's text. Three or
+  more shapes on a page are a layout of cards, read as columns as before.
+- **Contents pages.** Rows ending in a lone page number, with the entry in the
+  middle and section names in a third column, become a nested list
+  (`_extract_contents_page`), not a table.
+- **Headings.** Single letters and sentence-like bold lines are not headings;
+  a heading set backwards by its page's vote is read right to left from its
+  own letters; a title over two lines is one heading; a page of mostly
+  headings is a diagram.
+- **Brackets.** A Latin line with its brackets mirrored (`)2000(`) is turned
+  round when every bracket pairs up that way.
+
+- **Footnotes.** A block of small lines in the bottom 40% of a page with a
+  raised number or star in it is lifted off the page (`_lift_footnotes`) and
+  written after the page's text as `[^n]: text`. A small block without a
+  number (a running footer) is left alone.
+- **Pictures.** `engine/image_export.py` saves a PDF's illustrations of the body
+  of the text (not the decoration that comes back on a third of the pages, or
+  on 4 or more; not icons under 60 points on the short side; not anything whose
+  middle is in the top or bottom tenth of the page, a running header or footer)
+  as PNG files; the driver reports their number as `image_count`, and
+  `convert_driver.py --export-images <pdf> <folder> [markdown file]` saves them and
+  returns the links: an "Images" section, or with the Markdown given, the text
+  with the pictures in it. On a card with pictures,
+  "Save As…" asks whether to save the Markdown alone or with a `<name>_images`
+  folder beside it. A picture goes into the text after the paragraph that holds
+  the words printed just above it (or before the one that holds the words just
+  below), found by the sorted letters of each word so that repaired Hebrew
+  still matches; a picture whose neighbours are not found with confidence stays
+  in an "Images" section at the end. "Save all" and a file reopened from the
+  saved queue have no pictures to offer.
+
+`tests/quality_metrics.py <pdf>` measures a conversion against the PDF's own
+text layer (word recall, weak pages, headings, page-number headings, mostly
+empty table rows). `tests/document_structure_test.py` covers the helpers; the
+"Ministry guide (71pp)" check in `tests/regression_test.py` covers the whole.
+A table with mostly empty rows raises a layout warning (`_validate`).
+
 ## Hybrid PDF engine: docling for non-Hebrew layouts
 
 The whitespace-gap column-detection heuristic above (`_detect_column_gutter` / `_detect_row_bands`) has a real ceiling on genuinely complex layouts — magazine/guidebook-style pages with nested two-column regions, directory-style business listings, tight-set columns with no whitespace gutter at all. Confirmed against real travel-guidebook PDFs where sections still read as scrambled nonsense despite the fixes above.
@@ -207,13 +263,40 @@ For non-Hebrew PDFs, `convert_driver.py` now tries [`docling`](https://github.co
 - **Verified improvement**: on a real multi-region "Contents" table-of-contents page (a features list, a resources list, and a sidebar box interleaved across two columns) that the heuristic approach could never fully untangle, `docling`'s output reads in correct, fully linear order. Also verified on a 128-page guidebook page where the column-gutter heuristic found no whitespace gap at all (a tight-set layout) — `docling` still produced fluent, correctly-ordered prose there.
 - **OCR bonus**: `docling` bundles real OCR (RapidOCR), so scanned/image-only PDFs — previously reported by this app as "nothing extractable, needs OCR" with zero recovered text — now actually get text back. Tested against a genuinely scanned 76-page travel planner (zero text characters, one full-page image per page): recovered ~223,000 characters of markdown, the large majority clean and directly usable (business listings, addresses, phone numbers came through correctly), with isolated garbled stretches (roughly 3% of non-empty lines in a rough spot-check) around at least one stylized/decorative page element. Not perfect, but a real, substantial gap closed compared to recovering nothing at all.
 
-**Fully offline**: `docling`'s model weights (~500MB, Hugging Face Hub) and RapidOCR's own models (~30MB, downloaded straight into the installed `rapidocr` package directory) are pre-downloaded at *build* time — `build_python_runtime.sh` runs one throwaway conversion with `HF_HOME` redirected to `build/hf-cache`, and `build_app.sh` copies that cache into `Contents/Resources/hf-cache` alongside `python-runtime`. At runtime, `convert_driver.py` points `HF_HOME` at the bundled cache (packaged app: sibling `hf-cache` next to itself in `Resources/`; dev layout: `build/hf-cache`) and sets `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` before `docling` is imported, so it never attempts a network request — verified by running a conversion through the built app with the network proxy pointed at an unreachable address (fails fast rather than hanging) and by polling open sockets on the Python process during a live conversion (`lsof -p <pid> -i`, no connections observed).
+**Fully offline**: `docling`'s model weights (~500MB, Hugging Face Hub) and RapidOCR's own models (~30MB, downloaded straight into the installed `rapidocr` package directory) are pre-downloaded at *build* time — `build_python_runtime.sh` runs one throwaway conversion with `HF_HOME` redirected to `build/hf-cache`, and `build_app.sh` copies that cache into `Contents/Resources/hf-cache` alongside `python-runtime`. At runtime, `convert_driver.py` points `HF_HOME` at the bundled cache (packaged app: sibling `hf-cache` next to itself in `Resources/`; dev layout: `build/hf-cache`) and sets `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` before `docling` is imported, so conversion never attempts a network request — verified by running a conversion through the built app with the network proxy pointed at an unreachable address (fails fast rather than hanging) and by polling open sockets on the Python process during a live conversion (`lsof -p <pid> -i`, no connections observed).
 
 This substantially grows the bundled runtime: PyTorch + `docling`'s own dependencies add roughly 1.2GB to `python-runtime` on top of what `markitdown`'s extras need, plus the ~530MB model cache — pushing `MarkItDown.app` from tens of MB to roughly 2.6GB total. Expected and accepted as the cost of fully offline ML-based layout analysis.
 
 **`docling` runs in its own process.** The driver starts a second copy of itself (`convert_driver.py --docling-worker <file>`) for the `docling` conversion and reads the Markdown back. The fallback to `markitdown` used to cover Python exceptions only: a crash inside `docling`'s native libraries (SIGSEGV, seen on four of eight conversions of a 76-page document while the machine was short of memory) killed the driver itself, fallback included, and the app reported "Conversion failed". Now only the worker dies and the driver falls back. If the driver is stopped (the app's timeout, or removing a card) it stops the worker first, and a worker whose driver has disappeared exits within a second. Checked by staging the crash (a stand-in `docling` that kills its process on import), which is also a standing regression check, and by sending the driver SIGTERM and SIGKILL with a worker running.
 
 **Scope note**: this routing currently applies to `.pdf` files only — DOCX/PPTX/XLSX/etc. are unaffected and still go through `MarkItDown().convert()` exactly as before. Extending the same pattern to other formats is a reasonable follow-up if `docling`'s layout handling would help there too, but was out of scope here.
+
+
+## Importing websites (the only network feature)
+
+The globe button in the toolbar opens **Import a website**. It turns web pages into Markdown from addresses typed or pasted (one per line) and/or an XML sitemap (a file or a URL; sitemap indexes and `.gz` are followed). The user chooses between **one `.md` file per page** (plus an `index.md`) and **one combined file**, and a destination folder. The work is done by `engine/web_import.py` (also usable alone: `python web_import.py --out DIR [--sitemap F] [--urls F] [--single [NAME]] [URL ...]`), which the build copies to `Contents/Resources` next to `convert_driver.py`.
+
+**Privacy.** Document conversion stays offline. This feature is the one exception, and it connects only to the addresses the user supplies (the sheet says so). Rules built into the script, each covered by `tests/web_import_test.py`:
+
+- Only `http`/`https`; `file://` and other schemes are refused, including through redirects.
+- Addresses found *inside a sitemap* are fetched only from the sitemap's own host, so a downloaded sitemap cannot point this machine at other (or internal) servers. Addresses the user types are always fetched. `--any-host` lifts the restriction.
+- `robots.txt` is honored and requests are spaced 0.5 s apart (`--ignore-robots`, `--delay`).
+- Sitemaps containing a `DOCTYPE`/`ENTITY` declaration are refused (XML entity attacks); responses are capped at 20 MB.
+
+**Output.** Always UTF-8 without a BOM, whatever the page's own encoding (header charset, `<meta charset>`, then UTF-8, then Windows-1255 are tried when reading). Only the page's main content is kept (menus, headers, footers dropped); if `<main>`/`<article>` holds under half of the page's text, the whole body is used instead and the result notes it. Each file starts with front matter (`title`, `source`, `imported`).
+
+**Linked documents.** PDF, Office, CSV, EPUB and ZIP files linked from imported pages (and non-HTML addresses given directly) are not converted by the import. They are reported as `linked_files` and listed in the sheet as clickable links with a "Copy all links" button, so they can be downloaded and dropped into the app, which converts them with the full PDF pipeline.
+
+**Pages built by JavaScript (Angular, React, web components).** Their downloaded HTML holds empty placeholders (`<app-chapter-info></app-chapter-info>`) or almost no text, and the real content arrives from an API once a browser runs the page. A plain download cannot see it, which is how a chapter summary went missing from an `edu.929.org.il` import. The import therefore works for any site the same way: when a downloaded page has empty custom-element placeholders, or under 200 characters of text together with scripts (`--render auto`, the default), it is loaded in a headless Chromium-based browser already on the Mac (Chrome, Edge, Chromium, Brave or Vivaldi; `MARKITDOWN_BROWSER` or `--browser` pick one) and the resulting DOM is converted instead; `--render always` does this for every page and `never` turns it off (the sheet's checkbox). The browser gets a throwaway profile (no cookies, logins or extensions) and is stopped after 90 s. Like any browser it runs the page's scripts, which may contact the site's other servers (for example an API host), so this is the one place where the import reaches beyond the addresses typed. If no browser is installed or rendering fails, the downloaded page is kept and the note says which parts are missing. Not rendered: pages behind a login, content that appears only after a click or scroll, and anything the page loads after about 15 s of its own clock.
+
+**Limits.** Running the test suite without a local-port sandbox exercises `urllib` against a real local server; where binding a port is blocked it falls back to a fake transport and says so.
+
+
+## Problem log: finding what to improve without receiving files
+
+The app is offline, so nothing learns from your conversions on its own. Instead `engine/diagnostics.py` keeps a **local, content-free log** of conversions that did not go cleanly: one JSON line with the date, file extension, a power-of-two size class, the outcome (`warned`, `needs_review`, `failed`), the engines that touched it (`docling`, `markitdown`, `repair`, `indra`) and *kinds* of problem (fixed labels such as `split_niqqud` or `hebrew_orthography`, `other` for anything unrecognized) with a few counts. Never the file's name or path, its text, or a warning's own wording (several warnings quote a line of the document). Clean conversions are not logged. The file is `~/Library/Application Support/MarkItDownMac/diagnostics.jsonl`, capped at about 2 MB, and it never leaves the machine. Settings has a switch (on by default) and "Show log in Finder"; `MARKITDOWN_DIAGNOSTICS=0` turns it off for the driver directly.
+
+To see what needs work: `python engine/diagnostics.py summary [--days N]` prints counts by outcome, file type, problem, engine route and type x problem. A frequent pair there (for example `.pdf` + `split_niqqud` on the `docling` route) is the cue to build a synthetic fixture and a regression check for it, the way the existing fixtures were made. `other` entries mean a new kind of failure the classifier has no label for yet. Checked by `tests/diagnostics_test.py`, including that a quoted example and a file name placed in a warning never reach the log.
 
 ## Known gaps / deferred
 
@@ -250,6 +333,8 @@ markitdown/
       QueuePersistence.swift, AppSettings.swift, DesignSystem.swift
       Resources/                     Caprasimo font, app icon
   engine/                        the conversion engine (Python)
+    diagnostics.py                 local content-free problem log + `summary` CLI
+    web_import.py                  CLI: `python web_import.py --out DIR ...` -> JSON report; website/sitemap -> .md files
     convert_driver.py              CLI: `python convert_driver.py <path>` -> JSON {markdown, warnings, needs_confirmation};
                                    routes PDFs between markitdown and docling, then validates the result
     vendor/markitdown/             vendored library source (patched _pdf_converter.py), pyproject.toml, LICENSE (tests/ dropped)
@@ -263,3 +348,14 @@ markitdown/
   design/                        design reference (Claude Design export): HTML, zip, and the extracted folder
   build/                         (gitignored) release binary, python-runtime, hf-cache (docling models), MarkItDown.app
 ```
+
+## Last-resort OCR for Hebrew: Indra
+
+`convert_driver.py` ends with one more tier. When a PDF still needs confirmation after the normal conversion and the repair attempts (word-gap retries), every page is read from its image with [Indra OCR](https://github.com/datalab-to/indra) (`_read_with_indra`): a 1M-parameter ONNX model (about 73MB of weights, no PyTorch) with a right-to-left recognizer that returns Hebrew in logical order. It runs in a child process like docling, so a native crash cannot take the driver down, and it is offline: the weights are bundled in `Contents/Resources/indra-models` (dev layout: `build/indra-models`).
+
+- **When its result is used.** Only if it validates clean, or, for a text layer that decoded to damaged Hebrew, if it measures cleaner than what we had (`_badness`). A scan that docling read as Latin noise has no Hebrew to measure, so there only a clean validation counts. Otherwise the earlier result stays and keeps its warning. The result always carries a warning that the pages were read from images, because recognition still confuses similar letters.
+- **Tables.** Indra writes HTML tables; they are converted to the pipe tables the rest of the app produces, and tables whose cells are all empty (ruled frames in decorative layouts) are dropped.
+- **Measured** (7 regression fixtures, first 4 pages each, `--mode ocr`, i.e. ignoring the text layer, against our own output): word-level agreement 0.92-0.998 on five text-layer documents, which is evidence that it reads Hebrew print correctly. On the math worksheet's scanned pages our output was Latin noise and Indra's was readable Hebrew with small errors (`'` for `י` inside words, `תודש` for `חודש`). On the policy document's cover it read the title that our reading-order code still mirrors, but dropped the table of contents. Speed about one second per page on CPU. It is a fallback, not a replacement: where the text layer is sound it is exact, and Indra's own README lists complex tables, handwriting and degraded scans as weak spots.
+- **Not done:** the tier works on a whole document, so a PDF that mixes sound pages with scanned ones is not mixed per page. The scanned pages of such a file are still skipped by the Hebrew path (only the image-count note appears).
+- **License.** The code is Apache-2.0; the weights are OpenRAIL-M (free for personal use, not to be used to compete with the vendor's API). They live in gitignored `build/`, are fetched by `tools/build_python_runtime.sh` at build time, and are therefore never part of a published snapshot. Do not commit them.
+- **Regression.** `Scanned Hebrew PDF (no text layer) -- re-read by Indra OCR, announced` (slow, `--full`). Seen failing with the weights hidden (noise, `needs_confirmation` true) and passing with them.

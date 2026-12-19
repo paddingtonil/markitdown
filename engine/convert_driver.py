@@ -7,7 +7,13 @@ Usage:
 
 Converts the given file to Markdown and runs a lightweight post-conversion
 validation pass over the result, then prints a single JSON object to stdout:
-{"markdown": "...", "warnings": [...], "needs_confirmation": bool}.
+{"markdown": "...", "warnings": [...], "needs_confirmation": bool,
+"completeness": "...", "image_count": n}. `image_count` is the number of
+pictures that are content (not page decoration) in a PDF, 0 for other files;
+`--export-images <pdf> <folder> [markdown file]` saves them (see image_export.py).
+`completeness` says whether the source's words were
+found in the result (see completeness.py); text that appears to be missing
+also adds a warning and sets `needs_confirmation`.
 `warnings` is empty when validation found nothing to flag. `needs_confirmation`
 is true only when the content looks unreliable enough (currently: a Hebrew
 orthography-violation rate far above this project's known-good baselines, or
@@ -45,6 +51,11 @@ import json
 import os
 import re
 import sys
+from html.parser import HTMLParser
+
+# Sibling modules (diagnostics, font_learning) must import even when the
+# interpreter is started with -I, which leaves the script's folder off the path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Matches the summary note `_pdf_converter.py` appends when a PDF contains
 # images (diagrams, illustrations, numerals drawn as graphics) that have no
@@ -57,6 +68,64 @@ _IMAGE_NOTE_PATTERN = re.compile(
     r"This document contains (\d[\d,]*) images? across (\d[\d,]*) pages? "
     r"not represented above"
 )
+# Fewer letters per page than this, with a picture on every page, is a scan.
+_IMAGE_ONLY_LETTERS_PER_PAGE = 3
+# The same note's per-page breakdown: `Per-page counts: p.1: 3, p.2: 1.`
+_IMAGE_NOTE_PAGES_PATTERN = re.compile(r"Per-page counts: ([^*]*?)\.\*")
+_PAGE_NUMBER_PATTERN = re.compile(r"p\.(\d+)")
+
+# How many page ranges a warning spells out before saying "and N more".
+_MAX_PAGE_RANGES_SHOWN = 8
+
+
+def _format_pages(pages: list[int]) -> str:
+    """
+    `[3]` -> "page 3"; `[3, 5, 6, 7]` -> "pages 3, 5-7". Runs of consecutive
+    pages are collapsed, and a long list is cut after
+    `_MAX_PAGE_RANGES_SHOWN` ranges so one warning cannot fill the card.
+    """
+    ranges: list[tuple[int, int]] = []
+    for page in sorted(set(pages)):
+        if ranges and page == ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], page)
+        else:
+            ranges.append((page, page))
+    shown = [
+        str(first) if first == last else f"{first}\u2013{last}"
+        for first, last in ranges[:_MAX_PAGE_RANGES_SHOWN]
+    ]
+    text = ", ".join(shown)
+    hidden = len(ranges) - len(shown)
+    if hidden > 0:
+        text += f" and {hidden} more range{'s' if hidden != 1 else ''}"
+    total = len(set(pages))
+    return f"{'pages' if total != 1 else 'page'} {text}"
+
+
+def _pages_with_lines(lines: list[str]) -> list[int]:
+    """
+    The pages of the last PDF read page by page on which any of `lines`
+    appears, or [] when the page of a line is unknown (not a PDF, another
+    engine, or the converter read the document as a whole).
+    """
+    try:
+        from markitdown.converters import _pdf_converter
+    except Exception:
+        return []
+    wanted = {line for line in lines if line.strip()}
+    return sorted(
+        {
+            number
+            for number, chunk in getattr(_pdf_converter, "last_page_markdown", [])
+            if wanted.intersection(chunk.splitlines())
+        }
+    )
+
+
+def _where(lines: list[str]) -> str:
+    """` Found on pages 3, 5-7.` for the warning text, or '' if unknown."""
+    pages = _pages_with_lines(lines)
+    return f" Found on {_format_pages(pages)}." if pages else ""
 
 # Matches the trailing note `_pdf_converter.py` appends when one or more
 # pages hit an internal error during layout-aware extraction and fell back
@@ -115,6 +184,38 @@ def _hebrew_violation_rate(markdown: str) -> float | None:
     return violations / hebrew_letters * 1000
 
 
+# A page needs this many Hebrew letters for its own rate to say anything.
+_HEBREW_VIOLATION_PAGE_MIN_LETTERS = 150
+
+
+def _hebrew_violation_pages() -> list[int]:
+    """
+    Pages of the last page-by-page PDF read whose own violation rate is above
+    the document threshold. [] when the pages are unknown or none stands out
+    (a document-wide rate can be high with no single page to point at).
+    """
+    try:
+        from markitdown.converters import _pdf_converter
+        from markitdown.converters._pdf_converter import (
+            _hebrew_orthography_violations,
+        )
+    except Exception:
+        return []
+    pages = []
+    for number, chunk in getattr(_pdf_converter, "last_page_markdown", []):
+        letters = sum(
+            1 for ch in chunk if _HEBREW_BLOCK_START <= ord(ch) <= _HEBREW_BLOCK_END
+        )
+        if letters < _HEBREW_VIOLATION_PAGE_MIN_LETTERS:
+            continue
+        violations = _hebrew_orthography_violations(chunk) - len(
+            _HEBREW_ABBREVIATION_STEM_PATTERN.findall(chunk)
+        )
+        if violations / letters * 1000 > _HEBREW_VIOLATION_RATE_THRESHOLD:
+            pages.append(number)
+    return pages
+
+
 # The stem of a Hebrew abbreviation: `תנ` in `תנ"ך`, `עמ` in `עמ'`. The
 # orthography counter splits words at the gershayim/geresh, sees a word that
 # ends in the regular form of a letter that has a final form, and counts a
@@ -160,6 +261,25 @@ def _hebrew_symbol_substitution_lines(markdown: str) -> list[str]:
         line
         for line in markdown.splitlines()
         if _HEBREW_SYMBOL_SUBSTITUTION_PATTERN.search(line)
+    ]
+
+
+# A character pdfminer could not decode at all, printed as `(cid:275)`. It is
+# the loudest form of the same font problem, and was invisible to every check
+# above: a 395-page teacher's guide carried 8,086 of them (`מ(cid:275)יאות`,
+# every comma and full stop as `(cid:14)` / `(cid:15)`) and passed validation
+# with no warning. Ordinary prose never contains the literal text `(cid:` plus
+# digits, so a handful of lines is already proof; 3 matches the other
+# font-damage signals above.
+_UNDECODED_CHARACTER_PATTERN = re.compile(r"\(cid:\d+\)")
+_UNDECODED_CHARACTER_LINE_THRESHOLD = 3
+
+
+def _undecoded_character_lines(markdown: str) -> list[str]:
+    return [
+        line
+        for line in markdown.splitlines()
+        if _UNDECODED_CHARACTER_PATTERN.search(line)
     ]
 
 
@@ -260,6 +380,396 @@ def _ocr_wordlike_fraction(markdown: str) -> float | None:
     return wordlike / letter_tokens
 
 
+# Repair pass. A PDF that fails validation is re-extracted with other settings
+# and the cleanest result kept, instead of handing the user text known to be
+# damaged. Each attempt is a name (shown to the user when it wins) and the
+# environment overrides it runs with; the extraction reads them at call time.
+# Word-gap width is the first lever because it is what text layers without
+# space characters get wrong: gaps narrower than pdfplumber's default are
+# swallowed (words glued, lines then reversed), gaps wider than it split words.
+_REPAIR_ATTEMPTS: list[tuple[str, dict[str, str]]] = [
+    # The per-page reading knows about running headers, headings and the
+    # position of vowel points; the whole-document reading is only the default
+    # for plain text. Layout damage is what separates them, so it goes first.
+    ("page-by-page layout reading", {"MARKITDOWN_PDF_FORCE_PAGES": "1"}),
+    ("narrower word gaps (2pt)", {"MARKITDOWN_PDF_X_TOLERANCE": "2.0"}),
+    ("narrowest word gaps (1.2pt)", {"MARKITDOWN_PDF_X_TOLERANCE": "1.2"}),
+    ("wider word gaps (4pt)", {"MARKITDOWN_PDF_X_TOLERANCE": "4.0"}),
+]
+
+
+# Layout damage. The checks above are about the letters; none of them sees text
+# whose letters are all right but whose layout is not: justified lines padded
+# with runs of spaces, headings spelled one letter at a time, page-break
+# characters, the document's title repeated at every page break. A PDF with
+# these used to pass as clean. Each finding is (description, number of lines).
+# Padding between two words (letters, possibly with points or punctuation
+# before the gap). A list marker followed by two spaces ("-  item") and numbers
+# set apart in a worksheet are not it.
+_STRETCHED_SPACE_LINE = re.compile(
+    r"(?:[^\W\d_]|[\u0591-\u05c7.,;:!?]) {2,}[^\W\d_]"
+)
+_LIST_MARKER_PREFIX = re.compile(r"^(?:[-*o>]|#+|\d+[.)]) +")
+_LETTER_SPACED_LINE = re.compile(
+    r"^(?:#+ )?[א-ת](?: [א-ת]){2,}$"
+)
+_REPEATED_LINE_MIN_COUNT = 5
+_REPEATED_LINE_MIN_GAP = 15
+# A running header comes back once per page, so its spacing is about one page
+# of text: the longest gap is a small multiple of the shortest. A phrase that
+# recurs as part of the book's own structure (a teacher's guide whose boxes
+# are titled "בעקבות קריאת קטע המידע – נדע..." in 22 chapters, 73 to 1,083
+# lines apart) is content, not damage, and deleting it would lose text.
+_REPEATED_LINE_MAX_GAP_RATIO = 3
+
+
+def _is_evenly_spaced(spots: list[int]) -> bool:
+    gaps = [b - a for a, b in zip(spots, spots[1:])]
+    return max(gaps) <= _REPEATED_LINE_MAX_GAP_RATIO * min(gaps)
+
+
+def _is_book_structure(lines: list[str], spots: list[int]) -> bool:
+    """
+    True when a repeated line (at the indexes `spots` of `lines`) belongs to
+    the book's own structure, so it is not a page header left in the text.
+
+    It does when every repeat stands directly under the same heading, as a
+    note that opens one section of each chapter. A page header lands wherever
+    a page happens to break. All repeats have to agree: a wrong "yes" hides a
+    real defect, a wrong "no" only costs a warning.
+    """
+    above = {
+        next((lines[i].strip() for i in range(spot - 1, -1, -1) if lines[i].strip()), "")
+        for spot in spots
+    }
+    return len(above) == 1 and above.pop().startswith("#")
+
+
+def _structure_defects(markdown: str) -> list[tuple[str, int]]:
+    lines = markdown.splitlines()
+    body = [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("|")]
+    findings: list[tuple[str, int]] = []
+
+    form_feeds = markdown.count("\x0c")
+    if form_feeds:
+        findings.append(("page-break control characters", form_feeds))
+
+    stretched = sum(
+        1
+        for ln in lines
+        if not ln.lstrip().startswith("|")
+        and _STRETCHED_SPACE_LINE.search(_LIST_MARKER_PREFIX.sub("", ln.strip()))
+    )
+    if stretched >= max(5, len(body) // 30):
+        findings.append(("lines padded with runs of spaces between words", stretched))
+
+    letter_spaced = sum(1 for ln in body if _LETTER_SPACED_LINE.match(ln))
+    if letter_spaced >= 2:
+        findings.append(("lines spelled one letter at a time", letter_spaced))
+
+    positions: dict[str, list[int]] = {}
+    for index, ln in enumerate(lines):
+        text = ln.strip()
+        if (
+            len(text) < 15
+            or len(text.split()) < 3
+            or text[0] in "|-*#>0123456789"
+            or text[-1] in "-:,;"
+        ):
+            continue
+        positions.setdefault(text, []).append(index)
+    repeated = [
+        spots
+        for spots in positions.values()
+        if len(spots) >= _REPEATED_LINE_MIN_COUNT
+        and all(b - a >= _REPEATED_LINE_MIN_GAP for a, b in zip(spots, spots[1:]))
+        and _is_evenly_spaced(spots)
+        and not _is_book_structure(lines, spots)
+    ]
+    if repeated:
+        findings.append(("a line repeated at regular intervals, as a page header would be", max(len(s) for s in repeated)))
+    return findings
+
+
+def _badness(markdown: str) -> float:
+    """Lower is cleaner: the orthography rate plus a penalty per flagged line."""
+    rate = _hebrew_violation_rate(markdown) or 0.0
+    flagged = (
+        len(_hebrew_symbol_substitution_lines(markdown))
+        + len(_undecoded_character_lines(markdown))
+        + len(_reversed_bracket_lines(markdown))
+        + len(_split_pointed_word_lines(markdown))
+        + sum(count for _what, count in _structure_defects(markdown))
+    )
+    return rate + flagged
+
+
+# The per-page Markdown of the text-layer reading that `main` is working with,
+# kept so a page the OCR fallback is not needed for can keep its exact text.
+_TEXT_LAYER_PAGES: list[tuple[int, str]] = []
+
+
+def _current_pages() -> list[tuple[int, str]]:
+    try:
+        from markitdown.converters import _pdf_converter
+
+        return list(getattr(_pdf_converter, "last_page_markdown", []))
+    except Exception:
+        return []
+
+
+_NIQQUD_AND_MARKS = re.compile("[\u0591-\u05c7\"'\u05f3\u05f4]")
+_WORD_TOKEN = re.compile(r"[\w]+", re.UNICODE)
+# Below this share of a page's adjacent word pairs also being adjacent in the
+# OCR reading of the same page, the text layer's reading order (a rotated
+# table, mirrored lines, transposed cells) is not what the page shows.
+_MIN_ORDER_AGREEMENT = 0.6
+
+
+def _order_agreement(text: str, reference: str) -> float:
+    """Share of `text`'s adjacent word pairs that `reference` also has."""
+
+    def pairs(markdown: str) -> list[tuple[str, str]]:
+        words = _WORD_TOKEN.findall(_NIQQUD_AND_MARKS.sub("", markdown))
+        return list(zip(words, words[1:]))
+
+    own = pairs(text)
+    if not own:
+        return 1.0
+    other = set(pairs(reference))
+    return sum(1 for pair in own if pair in other) / len(own)
+
+
+_PAGE_NUMBER_LINE = re.compile(r"^(?:#+\s*)?\d{1,3}$")
+_FURNITURE_KEY_STRIP = re.compile(r"[\W\d_]+", re.UNICODE)
+_FURNITURE_EDGE_LINES = 3
+_FURNITURE_MIN_PAGES = 4
+
+
+def _strip_page_furniture(pages: dict[int, str]) -> dict[int, str]:
+    """
+    Removes the running header or footer the text layer repeats on page after
+    page (and the bare page number beside it). A line counts as furniture when
+    the same words, ignoring digits and punctuation, stand among the first or
+    last lines of at least `_FURNITURE_MIN_PAGES` pages and a quarter of them.
+    """
+    edges: dict[int, list[int]] = {}
+    keys: dict[int, dict[int, str]] = {}
+    for number, chunk in pages.items():
+        lines = chunk.splitlines()
+        filled = [i for i, line in enumerate(lines) if line.strip()]
+        edge = filled[:_FURNITURE_EDGE_LINES] + filled[-_FURNITURE_EDGE_LINES:]
+        edges[number] = sorted(set(edge))
+        keys[number] = {
+            i: _FURNITURE_KEY_STRIP.sub("", lines[i]) for i in edges[number]
+        }
+    seen: dict[str, set[int]] = {}
+    for number, per_line in keys.items():
+        for key in set(per_line.values()):
+            if len(key) >= 8:
+                seen.setdefault(key, set()).add(number)
+    furniture = {
+        key for key, where in seen.items()
+        if len(where) >= _FURNITURE_MIN_PAGES and len(where) >= 0.25 * len(pages)
+    }
+    if not furniture:
+        return dict(pages)
+    cleaned = {}
+    for number, chunk in pages.items():
+        lines = chunk.splitlines()
+        drop = {i for i, key in keys[number].items() if key in furniture}
+        if drop:
+            # a bare page number standing right beside the furniture
+            for i in edges[number]:
+                if _PAGE_NUMBER_LINE.match(lines[i].strip()) and any(
+                    abs(i - j) <= 2 for j in drop
+                ):
+                    drop.add(i)
+        kept = [line for i, line in enumerate(lines) if i not in drop]
+        cleaned[number] = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
+    return cleaned
+
+
+_BULLET_LINE = re.compile(r"^(#+\s+)?•\s*(.*)$")
+
+
+def _tidy_text_layer_bullets(chunk: str) -> str:
+    """
+    The text layer writes a bullet glued to its text (`•הודעה`), as an empty
+    line (`• •`), or inside a heading. Lists become Markdown list items;
+    table rows are left alone.
+    """
+    out = []
+    for line in chunk.splitlines():
+        match = None if line.startswith("|") else _BULLET_LINE.match(line)
+        if not match:
+            out.append(line)
+            continue
+        heading, rest = match.group(1), match.group(2).strip()
+        rest = re.sub(r"^(?:•\s*)+", "", rest)
+        if not rest:
+            continue
+        out.append(f"{heading}{rest}" if heading else f"- {rest}")
+    return "\n".join(out)
+
+
+def _table_rows(markdown: str) -> int:
+    return sum(1 for line in markdown.splitlines() if line.startswith("|") and "---" not in line)
+
+
+_COLLAPSED_TABLE_MIN_ROWS = 6
+
+
+def _table_collapsed(text_chunk: str, ocr_chunk: str) -> bool:
+    """
+    True when the text layer's table has far fewer rows than the OCR reads
+    from the same page: its cells were merged into one, and the OCR's table
+    separates them.
+    """
+    ocr_rows = _table_rows(ocr_chunk)
+    return ocr_rows >= _COLLAPSED_TABLE_MIN_ROWS and ocr_rows >= 2 * _table_rows(text_chunk)
+
+
+def _merge_text_layer_and_ocr(
+    text_pages: list[tuple[int, str]],
+    ocr_pages: list[tuple[int, str]],
+    check_order: bool = False,
+) -> str | None:
+    """
+    One reading from two: a page whose text layer decoded cleanly keeps it
+    (exact letters and vowel points), and only a page with undecoded
+    characters comes from the OCR. Reading everything from the images threw
+    away vowel points and good text on 300 pages of a 395-page guide in order
+    to fix 90, and turned pointed words into fragments. None when the text layer
+    has pages the OCR does not, so the caller keeps the full OCR.
+    """
+    if not text_pages or not ocr_pages:
+        return None
+    ocr_by_page = dict(ocr_pages)
+    text_by_page = dict(text_pages)
+    if not set(text_by_page) <= set(ocr_by_page):
+        return None
+    if check_order:
+        text_by_page = {
+            number: _tidy_text_layer_bullets(chunk)
+            for number, chunk in _strip_page_furniture(text_by_page).items()
+        }
+    chunks = []
+    for number in sorted(ocr_by_page):
+        # A page the text layer has nothing for (image-only) keeps the OCR.
+        chunk = text_by_page.get(number)
+        use = (
+            ocr_by_page[number]
+            if chunk is None
+            or _UNDECODED_CHARACTER_PATTERN.search(chunk)
+            # A symbol where a letter belongs is the same doubt as an undecoded
+            # character: the page is read from the image instead.
+            or (check_order and _hebrew_symbol_substitution_lines(chunk))
+            or (check_order and _table_collapsed(chunk, ocr_by_page[number]))
+            or (
+                check_order
+                and _order_agreement(chunk, ocr_by_page[number]) < _MIN_ORDER_AGREEMENT
+            )
+            else chunk
+        )
+        if os.environ.get("MARKITDOWN_DEBUG_MERGE") and chunk is not None:
+            print(
+                f"merge p.{number}: order {_order_agreement(chunk, ocr_by_page[number]):.2f} "
+                f"{'OCR' if use is ocr_by_page[number] else 'text'}",
+                file=sys.stderr,
+            )
+        if use.strip():
+            chunks.append(use.strip())
+    return "\n\n".join(chunks) or None
+
+
+def _learn_fonts_and_reread(path: str, ocr_pages: list[tuple[int, str]]) -> bool:
+    """
+    The text layer failed validation and OCR has now read the same pages. Where a
+    font's table can be learned from that OCR (see font_learning.py), re-read
+    the text layer with the learned tables, so that its exact words (and vowel
+    points) can be used page by page. True when a table was learned and the re-read
+    succeeded; `_TEXT_LAYER_PAGES` then holds the re-read pages and the OCR
+    pages are put back as the current ones.
+    """
+    try:
+        import font_learning
+        from markitdown.converters import _pdf_converter
+
+        learned = font_learning.learn(path, [chunk for _, chunk in ocr_pages])
+        if not learned:
+            return False
+        _pdf_converter.LEARNED_FONT_MAPS.update(learned)
+    except Exception:
+        return False
+    try:
+        reread = _run_markitdown(path)
+        if reread is None:
+            _pdf_converter.LEARNED_FONT_MAPS.clear()
+            return False
+        _TEXT_LAYER_PAGES[:] = _current_pages()
+        return True
+    finally:
+        _pdf_converter.last_page_markdown[:] = ocr_pages
+
+
+def _repair(path: str, text: str, ocr_derived: bool) -> tuple[str, list[str], bool, str | None]:
+    """
+    Tries `_REPAIR_ATTEMPTS` on a PDF whose first conversion needs review.
+    Returns (text, warnings, needs_confirmation, repair_name) for the first
+    attempt that validates clean, else for the least-bad attempt if it beats
+    the original, else the original unchanged (repair_name None).
+    """
+    best = (_badness(text), text, None)
+    _TEXT_LAYER_PAGES[:] = _current_pages()
+    best_pages = list(_TEXT_LAYER_PAGES)
+    for name, env in _REPAIR_ATTEMPTS:
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            candidate = _run_markitdown(path)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        if candidate is None:
+            continue
+        candidate = candidate.lstrip("\ufeff")
+        warnings, needs = _validate(candidate, ocr_derived=ocr_derived)
+        if not needs and not _structure_defects(candidate):
+            _TEXT_LAYER_PAGES[:] = _current_pages()
+            return candidate, warnings, False, name
+        score = _badness(candidate)
+        if score < best[0]:
+            best = (score, candidate, name)
+            best_pages = _current_pages()
+    _TEXT_LAYER_PAGES[:] = best_pages
+    _score, best_text, name = best
+    warnings, needs = _validate(best_text, ocr_derived=ocr_derived)
+    return best_text, warnings, needs, name
+
+
+def _mostly_empty_table_rows(markdown: str) -> list[str]:
+    """
+    Table rows with at most one filled cell and at least three empty ones: the
+    sign of a table whose columns were found wrongly, or of text laid out like
+    a table that is not one (a contents page, a row of display lettering).
+    The separator row of a table is not one.
+    """
+    rows = []
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or re.fullmatch(r"[|\s:\-]+", stripped) and "-" in stripped:
+            continue
+        cells = stripped.strip("|").split("|")
+        empty = sum(1 for cell in cells if not cell.strip())
+        if empty >= 3 and len(cells) - empty <= 1:
+            rows.append(line)
+    return rows
+
+
 def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool]:
     """
     Lightweight, low-false-positive checks on the converted Markdown.
@@ -298,15 +808,31 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
         )
         return warnings, True
 
+    image_only = False
     image_match = _IMAGE_NOTE_PATTERN.search(markdown)
     if image_match:
         image_count, page_count = image_match.group(1), image_match.group(2)
-        warnings.append(
-            f"{image_count} image(s) across {page_count} page(s) are visual "
-            "content (diagrams, illustrations, numerals drawn as graphics) "
-            "that couldn't be converted to text -- see the note at the end "
-            "of the Markdown for details."
+        pages_match = _IMAGE_NOTE_PAGES_PATTERN.search(markdown)
+        image_pages = (
+            [int(n) for n in _PAGE_NUMBER_PATTERN.findall(pages_match.group(1))]
+            if pages_match
+            else []
         )
+        where = f" ({_format_pages(image_pages)})" if image_pages else ""
+        warnings.append(
+            f"{image_count} image(s) across {page_count} page(s){where} are "
+            "visual content (diagrams, illustrations, numerals drawn as "
+            "graphics, or a picture of text) that couldn't be converted to "
+            "text -- see the note at the end of the Markdown for details."
+        )
+        # Nothing but pictures: a scan whose pages hold no text layer at all
+        # (and docling, if it ran, found none either). The page images are the
+        # only source, so ask for them to be read (see main()). A text PDF with
+        # some pictures has letters on its pages and never gets here.
+        images = int(image_count.replace(",", ""))
+        pages = int(page_count.replace(",", ""))
+        letters = len(re.findall(r"[A-Za-z\u05d0-\u05ea]", _IMAGE_NOTE_PATTERN.split(markdown)[0]))
+        image_only = images >= pages and letters < _IMAGE_ONLY_LETTERS_PER_PAGE * pages
 
     degraded_match = _DEGRADED_PAGE_NOTE_PATTERN.search(markdown)
     if degraded_match:
@@ -318,7 +844,7 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             "of this document."
         )
 
-    needs_confirmation = False
+    needs_confirmation = image_only
     rate = _hebrew_violation_rate(markdown)
     if rate is not None and rate > _HEBREW_VIOLATION_RATE_THRESHOLD:
         needs_confirmation = True
@@ -329,6 +855,11 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             "unreliable (e.g. a corrupted font encoding this app couldn't "
             "automatically recover from). Please review the output before "
             "relying on it."
+            + (
+                f" Worst on {_format_pages(bad_pages)}."
+                if (bad_pages := _hebrew_violation_pages())
+                else ""
+            )
         )
 
     substituted = _hebrew_symbol_substitution_lines(markdown)
@@ -340,6 +871,18 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             f"Hebrew letter should be (for example: \"{example}\") -- a sign "
             "of a font whose characters this app could not decode correctly. "
             "Please review the output before relying on it."
+            + _where(substituted)
+        )
+
+    undecoded = _undecoded_character_lines(markdown)
+    if len(undecoded) >= _UNDECODED_CHARACTER_LINE_THRESHOLD:
+        needs_confirmation = True
+        example = undecoded[0].strip()[:80]
+        warnings.append(
+            f"{len(undecoded)} lines contain characters the PDF's fonts could not "
+            f"decode, shown as (cid:N) (for example: \"{example}\"). Please review "
+            "the output before relying on it."
+            + _where(undecoded)
         )
 
     reversed_brackets = _reversed_bracket_lines(markdown)
@@ -351,6 +894,7 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             f"front (for example: \"{example}\") -- a sign that lines mixing "
             "Hebrew with English words or numbers were put together in the "
             "wrong order. Please review the output before relying on it."
+            + _where(reversed_brackets)
         )
 
     split_words = _split_pointed_word_lines(markdown)
@@ -362,6 +906,7 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             f"into pieces (for example: \"{example}\") -- the letters are all "
             "there, but words are broken by spaces. Please review the output "
             "before relying on it."
+            + _where(split_words)
         )
 
     if ocr_derived:
@@ -376,6 +921,40 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
                 "document comes out as meaningless characters. Please review the "
                 "output before relying on it."
             )
+
+    # Informational only: Indra reads decorative chapter-title fonts badly.
+    unread = [line for line in markdown.splitlines() if _UNREADABLE_HEADING in line]
+    if unread:
+        warnings.append(
+            f"{len(unread)} headings are in a decorative font that could not be "
+            "read and are marked " + _UNREADABLE_HEADING + ". The body text is "
+            "not affected." + _where(unread)
+        )
+    if _display_font_repairs:
+        wrong, right = next(iter(_display_font_repairs.items()))
+        warnings.append(
+            f"{len(_display_font_repairs)} words in headings were corrected "
+            f"from how they were read (for example {wrong} to {right}), "
+            "because the corrected word is the one used in the body text."
+        )
+
+    # Informational only, like the layout notes below.
+    empty_rows = _mostly_empty_table_rows(markdown)
+    if len(empty_rows) >= 3:
+        warnings.append(
+            f"{len(empty_rows)} table rows are almost empty -- the columns of a "
+            "table may have been split in the wrong places, or text that is not "
+            "a table was read as one. The words are there, but check the layout."
+            + _where(empty_rows)
+        )
+
+    # Informational only: the letters are right, so nothing here asks the user
+    # to confirm. main() has already tried to re-read the file by then.
+    for what, count in _structure_defects(markdown):
+        warnings.append(
+            f"The layout of the text is not clean: {count} x {what}. "
+            "The words are all there, but the formatting may need tidying."
+        )
 
     return warnings, needs_confirmation
 
@@ -510,6 +1089,7 @@ def _locate_model_cache_dir() -> str | None:
 
 
 _DOCLING_WORKER_FLAG = "--docling-worker"
+_INDRA_WORKER_FLAG = "--indra-worker"
 
 
 def _convert_via_docling_subprocess(path: str) -> str:
@@ -517,12 +1097,22 @@ def _convert_via_docling_subprocess(path: str) -> str:
     Converts `path` with docling in a child process (this same script, run
     with `_DOCLING_WORKER_FLAG`) and returns the Markdown. Raises on any
     failure, including the child being killed by a signal.
+    """
+    return _run_worker_subprocess(_DOCLING_WORKER_FLAG, path)["markdown"]
+
+
+def _run_worker_subprocess(flag: str, path: str) -> dict:
+    """
+    Runs this script as a child process with `flag` and returns the JSON it
+    prints. Raises on any failure, including the child being killed by a
+    signal.
 
     docling's native libraries (PyTorch, onnxruntime) can crash with SIGSEGV,
     seen repeatedly on a 76-page document while the machine was short of
     memory. A crash like that is not a Python exception: run in-process it
     took the whole driver down, fallback code included, and the user got
-    "Conversion failed" for a file markitdown could have converted.
+    "Conversion failed" for a file markitdown could have converted. The OCR
+    engine (onnxruntime too) gets the same isolation.
 
     If this process is told to stop (the app stops a conversion on timeout
     or when its card is removed), the child is stopped first -- otherwise it
@@ -532,7 +1122,7 @@ def _convert_via_docling_subprocess(path: str) -> str:
     import subprocess
 
     child = subprocess.Popen(
-        [sys.executable, "-B", os.path.abspath(__file__), _DOCLING_WORKER_FLAG, path],
+        [sys.executable, "-B", os.path.abspath(__file__), flag, path],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -549,25 +1139,269 @@ def _convert_via_docling_subprocess(path: str) -> str:
             signal.signal(signum, handler)
 
     if child.returncode != 0:
-        raise RuntimeError(f"docling worker exited with {child.returncode}")
-    return json.loads(stdout)["markdown"]
+        raise RuntimeError(f"{flag} worker exited with {child.returncode}")
+    return json.loads(stdout)
 
 
-def _docling_worker(path: str) -> int:
-    """Child-process side of `_convert_via_docling_subprocess`: converts
-    `path` and prints {"markdown": ...}. Any failure is a non-zero exit."""
+def _exit_when_parent_dies() -> None:
+    """Worker side of `_run_worker_subprocess`: the parent's signal handler
+    cannot run if it is killed outright, so the child watches for it."""
     import threading
     import time
 
     parent = os.getppid()
 
     def exit_with_parent() -> None:
-        # The parent's signal handler cannot run if it is killed outright.
         while os.getppid() == parent:
             time.sleep(1)
         os._exit(1)
 
     threading.Thread(target=exit_with_parent, daemon=True).start()
+
+
+# Offline OCR for what the text layer cannot give: Indra OCR (datalab-to/indra,
+# a 1M-parameter ONNX model, no PyTorch) reads Hebrew in logical order from the
+# page image. docling's RapidOCR cannot read Hebrew at all, and a PDF whose
+# fonts decode to the wrong characters has no text to repair. Weights are
+# bundled like docling's (see `_locate_model_cache_dir`), never downloaded at
+# conversion time. Last resort only: it replaces the text layer's reading, which
+# is exact where it works, with a recognizer that can still confuse similar
+# letters, so the result is always announced to the user.
+_INDRA_MODEL_DIR_NAME = "indra-models"
+
+
+def _locate_indra_model_dir() -> str | None:
+    """Bundled Indra weights: next to this script in the packaged app
+    (Contents/Resources/indra-models), else build/indra-models in the project."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(here, _INDRA_MODEL_DIR_NAME),
+        os.path.join(os.path.dirname(here), "build", _INDRA_MODEL_DIR_NAME),
+    ):
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _indra_worker(path: str) -> int:
+    """Child-process side of `_read_with_indra`: OCRs every page of `path`
+    and prints {"pages": [markdown, ...]}. Any failure is a non-zero exit."""
+    _exit_when_parent_dies()
+    try:
+        import indra_ocr
+
+        model_dir = _locate_indra_model_dir()
+        converter = indra_ocr.load(
+            path=model_dir, mode="ocr", threads=max(1, (os.cpu_count() or 2) - 1)
+        )
+        pages = [page.markdown for _index, page in converter.convert(path)]
+    except Exception:
+        return 1
+    json.dump({"pages": pages}, sys.stdout, ensure_ascii=False)
+    return 0
+
+
+class _HtmlTableCollector(HTMLParser):
+    """Rows of cell texts from one Indra `<table>` block."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag == "tr":
+            self.rows.append([])
+        elif tag in ("td", "th") and self.rows:
+            self._cell = []
+        elif tag == "br" and self._cell is not None:
+            self._cell.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th") and self._cell is not None and self.rows:
+            self.rows[-1].append(" ".join("".join(self._cell).split()))
+            self._cell = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+
+_HTML_TABLE_PATTERN = re.compile(r"<table>.*?</table>", re.DOTALL)
+
+# A question-number column such as `1א | 1ב | 2 | 15ב`. Indra reads the bold
+# alef of `15א` as a Latin N and writes `N15`, while the bet rows beside it
+# come out right. The column itself is the evidence: it is repaired only when
+# at least one cell is a lettered number and most of its cells are numbers, so
+# a plain `N5` in some other column is kept.
+_QUESTION_NUMBER = re.compile(r"^(?:N)?\d{1,2}(?:[א-ת](?:-[א-ת])?)?$")
+_LETTERED_NUMBER = re.compile(r"^\d{1,2}[א-ת](?:-[א-ת])?$")
+_N_FOR_ALEF = re.compile(r"^N(\d{1,2})$")
+
+
+def _repair_alef_read_as_n(rows: list[list[str]]) -> None:
+    """Rewrites `N15` to `15א` in place, in columns that number their rows."""
+    for col in range(max(len(row) for row in rows)):
+        cells = [row[col] for row in rows if col < len(row) and row[col]]
+        if not any(_LETTERED_NUMBER.match(cell) for cell in cells):
+            continue
+        if sum(1 for cell in cells if _QUESTION_NUMBER.match(cell)) < 0.6 * len(cells):
+            continue
+        for row in rows:
+            if col < len(row):
+                match = _N_FOR_ALEF.match(row[col])
+                if match:
+                    row[col] = match.group(1) + "א"
+
+
+def _indra_tables_to_markdown(markdown: str) -> str:
+    """
+    Indra writes tables as HTML; every other path of this app writes pipe
+    tables. A table whose cells are all empty (Indra finds ruled frames and
+    boxes in decorative layouts) carries no content and is dropped.
+    """
+
+    def convert(match: re.Match) -> str:
+        collector = _HtmlTableCollector()
+        collector.feed(match.group(0))
+        rows = [row for row in collector.rows if row]
+        if not any(cell for row in rows for cell in row):
+            return ""
+        _repair_alef_read_as_n(rows)
+        width = max(len(row) for row in rows)
+        rows = [row + [""] * (width - len(row)) for row in rows]
+        lines = ["| " + " | ".join(c.replace("|", "\\|") for c in row) + " |" for row in rows]
+        lines.insert(1, "| " + " | ".join("---" for _ in range(width)) + " |")
+        return "\n".join(lines)
+
+    return re.sub(r"\n{3,}", "\n\n", _HTML_TABLE_PATTERN.sub(convert, markdown))
+
+
+_UNREADABLE_HEADING = "[כותרת לא נקראה]"
+_HEBREW_WORD_PATTERN = re.compile(r"[א-ת]{3,}")
+_PARAGRAPH_MIN_CHARS = 60
+_TWIN_MIN_PARAGRAPH_COUNT = 3
+_TWIN_DOMINANCE = 5
+# Only ayin read as tsadi occurs; the reverse swap would "fix" real words
+# (עיור to ציור, העד to הצד).
+_AYIN_TSADI = {"צ": "ע"}
+_HEBREW_DOCUMENT_MIN_LETTERS = 200
+
+_display_font_repairs: dict[str, str] = {}
+
+
+def _ayin_tsadi_twins(word: str) -> list[str]:
+    return [
+        word[:i] + _AYIN_TSADI[ch] + word[i + 1 :]
+        for i, ch in enumerate(word)
+        if ch in _AYIN_TSADI
+    ]
+
+
+def _repair_display_fonts(pages: list[str]) -> list[str]:
+    """Display fonts: (1) a word with a tsadi whose twin with an ayin is seen in >=3 paragraph
+    lines, and at least 5x as often in paragraphs as the word itself, is
+    replaced by the twin (everywhere, since Indra also leaks these misreadings
+    into subtitles and list items); (2) a heading with no Hebrew letter becomes
+    _UNREADABLE_HEADING, an empty heading is dropped. Other paragraph words are untouched."""
+    _display_font_repairs.clear()
+    all_text = "\n".join(pages)
+    if len(re.findall(r"[א-ת]", all_text)) < _HEBREW_DOCUMENT_MIN_LETTERS:
+        return pages
+
+    def is_paragraph(line: str) -> bool:
+        return len(line) >= _PARAGRAPH_MIN_CHARS and not line.startswith(("#", "|"))
+
+    paragraph_counts: dict[str, int] = {}
+    for line in all_text.splitlines():
+        if is_paragraph(line):
+            for word in _HEBREW_WORD_PATTERN.findall(line):
+                paragraph_counts[word] = paragraph_counts.get(word, 0) + 1
+
+    heading_words = {
+        word
+        for line in all_text.splitlines()
+        if line.startswith("#")
+        for word in _HEBREW_WORD_PATTERN.findall(line)
+    }
+
+    fixes: dict[str, str] = {}
+    for line in all_text.splitlines():
+        for word in _HEBREW_WORD_PATTERN.findall(line):
+            if word in fixes:
+                continue
+            own = paragraph_counts.get(word, 0)
+            count, best = max(
+                ((paragraph_counts.get(t, 0), t) for t in _ayin_tsadi_twins(word)),
+                default=(0, ""),
+            )
+            # The twin must be a word of the body text, and far commoner there
+            # than this word: a pair like ציר/עיר with similar counts is two
+            # real words, not a misreading.
+            # A word seen in a heading is evidence of a display font, so the
+            # twin only has to be the commoner of the two there.
+            dominance = 1 if word in heading_words else _TWIN_DOMINANCE
+            if count >= _TWIN_MIN_PARAGRAPH_COUNT and count >= dominance * own:
+                fixes[word] = best
+    _display_font_repairs.update(fixes)
+
+    def fix_words(line: str) -> str:
+        return _HEBREW_WORD_PATTERN.sub(lambda m: fixes.get(m.group(0), m.group(0)), line)
+
+    cleaned = []
+    for page in pages:
+        out = []
+        for line in page.split("\n"):
+            heading = re.match(r"^(#{1,6})[ \t]*(.*)$", line)
+            if heading:
+                title = heading.group(2).strip()
+                if not title:
+                    continue
+                if not re.search(r"[א-ת]", title):
+                    out.append(f"{heading.group(1)} {_UNREADABLE_HEADING}")
+                    continue
+            out.append(fix_words(line))
+        cleaned.append(re.sub(r"\n{3,}", "\n\n", "\n".join(out)))
+    return cleaned
+
+
+def _read_with_indra(path: str) -> str | None:
+    """
+    Reads every page of the PDF from its image with Indra OCR. None when the
+    engine or its bundled weights are missing, or the worker failed -- the
+    caller then keeps what it had. Also records the pages for `_where`, so
+    warnings about this text name pages like the other engine's do.
+    """
+    import importlib.util
+
+    if importlib.util.find_spec("indra_ocr") is None or _locate_indra_model_dir() is None:
+        return None
+    try:
+        pages = _run_worker_subprocess(_INDRA_WORKER_FLAG, path)["pages"]
+    except Exception:
+        return None
+    chunks = [
+        chunk.strip()
+        for chunk in _repair_display_fonts(
+            [_indra_tables_to_markdown(page).strip() for page in pages]
+        )
+    ]
+    try:
+        from markitdown.converters import _pdf_converter
+
+        _pdf_converter.last_page_markdown[:] = [
+            (number, chunk) for number, chunk in enumerate(chunks, start=1)
+        ]
+    except Exception:
+        pass
+    text = "\n\n".join(chunk for chunk in chunks if chunk)
+    return text or None
+
+
+def _docling_worker(path: str) -> int:
+    """Child-process side of `_convert_via_docling_subprocess`: converts
+    `path` and prints {"markdown": ...}. Any failure is a non-zero exit."""
+    _exit_when_parent_dies()
 
     try:
         markdown = _convert_via_docling(path)
@@ -867,9 +1701,74 @@ def _run_markitdown(path: str) -> str | None:
 _AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".mp4")
 
 
+def _disable_onnxruntime_telemetry() -> None:
+    """
+    `markitdown` loads onnxruntime (file-type detection), whose Microsoft
+    telemetry layer tries to persist a device ID and dispatches events from
+    background threads. This app is offline and private, so switch it off.
+    It is also the source of an exit-time abort (see the end of this file).
+    """
+    try:
+        import onnxruntime
+
+        onnxruntime.disable_telemetry_events()
+    except Exception:
+        pass
+
+
+def _record_diagnostics(path: str, outcome: str, warnings: list[str], route: list[str]) -> None:
+    """Appends a content-free entry to the local problem log; see diagnostics.py."""
+    try:
+        import diagnostics
+
+        diagnostics.record(path, outcome=outcome, warnings=warnings, route=route)
+    except Exception:
+        pass
+
+
+def _check_completeness(path: str, text: str, route: list[str]) -> tuple[str, str, str | None]:
+    """Compares the result with a second reading of the source (completeness.py)."""
+    # Page images were read because the file's own text could not be trusted,
+    # so there is nothing reliable to compare the result with.
+    if "indra" in route:
+        return (
+            "unverifiable",
+            "Completeness not verified: the text was read from page images",
+            None,
+        )
+    try:
+        import completeness
+
+        return completeness.report(completeness.measure(path, text))
+    except Exception:
+        # The check must never turn a finished conversion into a failure, and
+        # must say so when it did not run.
+        return "unverifiable", "Completeness not verified: the check could not run", None
+
+
 def main() -> int:
+    _disable_onnxruntime_telemetry()
     if len(sys.argv) == 3 and sys.argv[1] == _DOCLING_WORKER_FLAG:
         return _docling_worker(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] == _INDRA_WORKER_FLAG:
+        return _indra_worker(sys.argv[2])
+
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "--export-images":
+        import image_export
+
+        # An optional file holding the converted Markdown: the pictures are then
+        # put into the text, not only listed after it.
+        markdown = None
+        if len(sys.argv) == 5:
+            with open(sys.argv[4], encoding="utf-8") as handle:
+                markdown = handle.read()
+        print(
+            json.dumps(
+                image_export.export_images(sys.argv[2], sys.argv[3], markdown),
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <path-to-file>", file=sys.stderr)
@@ -887,6 +1786,8 @@ def main() -> int:
         return 1
 
     text: str | None = None
+    # Engines that touched this file, for the local problem log (diagnostics.py).
+    route: list[str] = []
     # True when the text was read from page images rather than from the PDF's
     # own text layer: docling produced it, and the sample of the text layer
     # (up to `_HEBREW_SAMPLE_MAX` pages) found next to no letters.
@@ -902,6 +1803,7 @@ def main() -> int:
     if use_docling:
         try:
             text = _convert_via_docling_subprocess(path)
+            route.append("docling")
             ocr_derived = alpha_count < _HEBREW_MIN_ALPHA_CHARS
         except Exception:
             # docling failed (unsupported/corrupt PDF, missing models, a
@@ -916,7 +1818,10 @@ def main() -> int:
     if text is None:
         text = _run_markitdown(path)
         if text is None:
+            _record_diagnostics(path, "failed", [], route)
             return 1
+        route.append("markitdown")
+        _TEXT_LAYER_PAGES[:] = _current_pages()
 
     # A UTF-8 byte-order mark at the start of a text file survives decoding
     # as an invisible U+FEFF character in front of the first word.
@@ -924,8 +1829,116 @@ def main() -> int:
 
     warnings, needs_confirmation = _validate(text, ocr_derived=ocr_derived)
 
+    if (
+        (needs_confirmation or _structure_defects(text))
+        and path.lower().endswith(".pdf")
+        and not ocr_derived
+    ):
+        text, warnings, needs_confirmation, repair = _repair(path, text, ocr_derived)
+        if repair:
+            route.append("repair")
+            clean = not needs_confirmation and not _structure_defects(text)
+            warnings.insert(
+                0,
+                f"The first conversion of this file looked damaged, so it was "
+                f"re-read with {repair}"
+                + (
+                    "; the result now passes the checks."
+                    if clean
+                    else "; it is better but still needs review."
+                ),
+            )
+
+    if needs_confirmation and path.lower().endswith(".pdf"):
+        # Nothing the text layer offers validates: read the page images. Kept
+        # only when it validates clean, or (for a text layer that decoded to
+        # damaged Hebrew) when it is measurably cleaner than what we had; a
+        # scan read as Latin noise has no Hebrew to measure, so there only a
+        # clean validation counts.
+        ocr_text = _read_with_indra(path)
+        merged = None
+        if ocr_text is not None and not ocr_derived:
+            learned_fonts = _learn_fonts_and_reread(path, _current_pages())
+            if learned_fonts:
+                route.append("font-learning")
+            merged = _merge_text_layer_and_ocr(
+                list(_TEXT_LAYER_PAGES), _current_pages(), check_order=learned_fonts
+            )
+            # Kept when it passes the checks (the full OCR does not), or is no
+            # worse: layout nits must not outweigh a result that needs review.
+            if os.environ.get("MARKITDOWN_DEBUG_MERGE") and merged is not None:
+                print(
+                    f"merged: needs={_validate(merged)[1]} badness={_badness(merged):.2f} "
+                    f"ocr badness={_badness(ocr_text):.2f} warnings={_validate(merged)[0]}",
+                    file=sys.stderr,
+                )
+            if merged is not None and (
+                not _validate(merged)[1] or _badness(merged) <= _badness(ocr_text)
+            ):
+                ocr_text = merged
+            else:
+                merged = None
+        if ocr_text is not None:
+            ocr_warnings, ocr_needs = _validate(ocr_text)
+            if not ocr_needs or (not ocr_derived and _badness(ocr_text) < _badness(text)):
+                text, warnings, needs_confirmation = ocr_text, ocr_warnings, ocr_needs
+                route.append("indra")
+                warnings.insert(
+                    0,
+                    (
+                        "Some pages of this PDF could not be read reliably from the "
+                        "file itself, so only those pages were read from their "
+                        "images with offline text recognition; the other pages "
+                        "keep their exact text"
+                        if merged is not None
+                        else "The text of this PDF could not be read reliably from "
+                        "the file itself, so every page was read from its image "
+                        "with offline text recognition"
+                    )
+                    + (
+                        "; it passes the checks."
+                        if not needs_confirmation
+                        else "; it is better but still needs review."
+                    )
+                    + " Recognition can still confuse similar letters, so skim "
+                    "the result before relying on it.",
+                )
+
+    if path.lower().endswith(".pdf"):
+        try:
+            import pdf_extras
+
+            text = pdf_extras.restore(path, text)
+        except Exception:
+            # An extra: a finished conversion must not fail over it.
+            warnings.append("Links and code blocks could not be restored from this PDF.")
+
+    verdict, completeness_note, missing_warning = _check_completeness(path, text, route)
+    if missing_warning:
+        warnings.insert(0, missing_warning)
+        needs_confirmation = True
+
+    _record_diagnostics(
+        path,
+        "needs_review" if needs_confirmation else ("warned" if warnings else "ok"),
+        warnings,
+        route,
+    )
+
+    image_count = 0
+    if path.lower().endswith(".pdf"):
+        import image_export
+
+        image_count = image_export.count_content_images(path)
+
     json.dump(
-        {"markdown": text, "warnings": warnings, "needs_confirmation": needs_confirmation},
+        {
+            "markdown": text,
+            "warnings": warnings,
+            "needs_confirmation": needs_confirmation,
+            "completeness": completeness_note,
+            "image_count": image_count,
+        },
         sys.stdout,
         ensure_ascii=False,
     )
@@ -933,4 +1946,17 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    status = main()
+    # Leave without running interpreter teardown. onnxruntime's telemetry
+    # threads can still be dispatching events while the process is being torn
+    # down, and locking a mutex that static destruction has already destroyed
+    # throws inside a noexcept path: "libc++abi: terminating due to uncaught
+    # exception of type std::__1::system_error", SIGABRT, exit code 6 -- after
+    # the conversion had finished and its JSON was written. The app reads a
+    # non-zero exit as a failed conversion. Everything this script produces is
+    # already flushed below, so nothing is lost by skipping teardown.
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        os._exit(status)

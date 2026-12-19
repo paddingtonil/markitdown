@@ -235,5 +235,26 @@ if [[ "$RAPIDOCR_MODEL_COUNT" -eq 0 ]]; then
 fi
 echo "[build_python_runtime] rapidocr models present ($RAPIDOCR_MODEL_COUNT .onnx files) -- bundled automatically via python-runtime/."
 
+# 6. Indra OCR (datalab-to/indra): the offline OCR that reads Hebrew, used by
+#    convert_driver.py as the last resort for pages whose text layer cannot be
+#    trusted (scans, fonts that decode to the wrong characters). Installed
+#    without dependencies: numpy, onnxruntime, opencv, pypdfium2 and
+#    huggingface_hub are already in the runtime (its own pin on
+#    opencv-python-headless would put a second cv2 next to opencv-python).
+#    Code is Apache-2.0; the weights are OpenRAIL-M (personal use), so they are
+#    bundled into the app but must never be committed or published in a
+#    snapshot -- they live in build/, which is gitignored.
+INDRA_REVISION="bd02167fdf2005a19962cc15188f8496a2c87d3b"
+echo "[build_python_runtime] Installing Indra OCR..."
+"$PYTHON_BIN" -m pip install --quiet --no-deps -c "$CONSTRAINTS_FILE" indra-ocr
+mkdir -p "$BUILD_DIR/indra-models"
+"$PYTHON_BIN" -c "
+from huggingface_hub import snapshot_download
+snapshot_download('datalab-to/indra-ocr', revision='$INDRA_REVISION', local_dir='$BUILD_DIR/indra-models')
+import indra_ocr
+indra_ocr.load(path='$BUILD_DIR/indra-models')
+print('indra OK')
+"
+
 echo "$VENDOR_STAMP" > "$STAMP_FILE"
 echo "[build_python_runtime] Done. Runtime ready at $RUNTIME_DIR"

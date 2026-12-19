@@ -1,5 +1,7 @@
 import sys
 import io
+import os
+import math
 import re
 import unicodedata
 from typing import BinaryIO, Any
@@ -66,6 +68,13 @@ _document_letter_counts = [0, 0]
 # `_resolve_deferred_tables` replaces at the end of the document.
 _pending_tables: list[tuple[list[list[str]], tuple[int, int], bool]] = []
 _TABLE_TOKEN_PATTERN = re.compile("(\n?)\x00table:(\\d+)\x00(\n?)")
+
+# (1-based page number, Markdown) for every page of the last PDF `convert`
+# read page by page, in document order. Nothing in the Markdown says where a
+# page ends, so a caller that finds a problem in the text (the validation in
+# `convert_driver.py`) reads the page from here. Empty when the last
+# conversion fell back to reading the whole document at once.
+last_page_markdown: list[tuple[int, str]] = []
 
 # A context (page or document) with fewer letters than this has no say.
 _MIN_CONTEXT_LETTERS = 20
@@ -194,9 +203,21 @@ def _hebrew_letters_only(text: str) -> str:
     )
 
 
+# An acronym with gershayim before its last letter (`ראמ"ה`). It is one word,
+# and may end in either form of a letter (`סה"כ`, `תנ"ך`).
+_HEBREW_ACRONYM_RE = re.compile('(?<![א-ת])([א-ת]+)["״][א-ת](?![א-ת])')
+
+
 def _hebrew_orthography_violations(text: str) -> int:
-    violations = 0
-    for match in _HEBREW_WORD_PATTERN.finditer(_hebrew_letters_only(text)):
+    text = _hebrew_letters_only(text)
+    # Split at the gershayim, `ראמ` looked like a word ending in a non-final
+    # letter, which kept the footers of an exam specification mirrored.
+    violations = sum(
+        ch in _FINAL_TO_REGULAR
+        for acronym in _HEBREW_ACRONYM_RE.finditer(text)
+        for ch in acronym.group(1)
+    )
+    for match in _HEBREW_WORD_PATTERN.finditer(_HEBREW_ACRONYM_RE.sub(" ", text)):
         word = match.group(0)
         last_idx = len(word) - 1
         for i, ch in enumerate(word):
@@ -1029,13 +1050,213 @@ def _install_hebrew_glyph_name_priority() -> None:
             _prefer_hebrew_glyph_names(self, spec)
         except Exception:
             pass
+        try:
+            _apply_learned_font_map(self)
+        except Exception:
+            pass
 
     font_class.__init__ = init_with_hebrew_glyph_names  # type: ignore[method-assign]
     font_class._hebrew_glyph_name_priority = True  # type: ignore[attr-defined]
 
 
+# -- Truncated ToUnicode ranges (composite Hebrew fonts) -----------------------
+#
+# Some exporters write a composite (Type0, Identity-H) font whose glyph ids
+# follow the typeface's own order -- the Hebrew alphabet is one run, the digits
+# another -- and a ToUnicode CMap that lists each run but drops the codes at the
+# edges of it: `<00fd><010f><05d0>` (alef..ayin) and `<0111><0112><05e4>`
+# (pe, final tsadi) leave 0x110 (final pe) and 0x113 (tsadi) unmapped, and
+# `<0011><0019><0030>` (digits 0-8) leaves 0x1a ('9') unmapped. pdfminer prints
+# every such code as "(cid:N)": a real teacher's guide came out with 8,000 of
+# them, `מ(cid:275)יאות`, page numbers `5(cid:26)`.
+#
+# Two narrow, evidence-based repairs, both applied only to a font that already
+# maps at least three Hebrew letters:
+#  * an unmapped code between two mapped codes whose code->character offsets
+#    are identical belongs to the same run (the offset is the proof);
+#  * a run of the digits '0'..'8' is continued to '9'.
+# Anything else stays unmapped rather than guessed.
+_MAX_RUN_GAP = 3
+
+
+def _fill_truncated_run_gaps(cid2unichr: dict[int, str]) -> int:
+    """Adds the missing codes to `cid2unichr` in place; returns how many."""
+    single = {c: ord(u) for c, u in cid2unichr.items() if isinstance(u, str) and len(u) == 1}
+    if sum(1 for u in single.values() if any(lo <= u <= hi for lo, hi in _HEBREW_CODEPOINT_RANGES)) < 3:
+        return 0
+    codes = sorted(single)
+    added: dict[int, str] = {}
+    for lower, upper in zip(codes, codes[1:]):
+        gap = upper - lower - 1
+        if not 0 < gap <= _MAX_RUN_GAP:
+            continue
+        offset = single[lower] - lower
+        if single[upper] - upper != offset:
+            continue
+        for code in range(lower + 1, upper):
+            if code not in cid2unichr:
+                added[code] = chr(code + offset)
+    digit_eight = ord("8")
+    for code, u in single.items():
+        if u == digit_eight and (code - 1) in single and single[code - 1] == digit_eight - 1:
+            if (code + 1) not in cid2unichr and (code + 1) not in added:
+                added[code + 1] = "9"
+    cid2unichr.update(added)
+    return len(added)
+
+
+# -- Tables learned from OCR (see engine/font_learning.py) ----------------------
+#
+# A font whose ToUnicode lies (the space is a letter, digits are letters, the
+# alphabet is shuffled) is given the table the driver learned by comparing the
+# text layer with an OCR reading of the same pages. Keyed by
+# `font_learning_key`, which must be computed on the table as it ships (after
+# the gap fill, before anything here changes it).
+LEARNED_FONT_MAPS: dict[str, dict] = {}
+
+
+def _font_code_table(font: Any) -> dict:
+    """The dict pdfminer decodes a font's codes with: the ToUnicode table when
+    the font has one, else (a simple font) its encoding's table."""
+    unicode_map = getattr(font, "unicode_map", None)
+    if unicode_map is not None:
+        return unicode_map.cid2unichr
+    return getattr(font, "cid2unicode", None) or {}
+
+
+def font_learning_key(font: Any) -> str:
+    key = getattr(font, "_learning_key", None)
+    if key is None:
+        import hashlib
+
+        items = sorted(_font_code_table(font).items())
+        digest = hashlib.sha1(repr(items).encode("utf-8")).hexdigest()[:12]
+        key = f"{getattr(font, 'fontname', '')}|{digest}"
+        font._learning_key = key
+    return key
+
+
+def _is_hebrew_letter(char: Any) -> bool:
+    return isinstance(char, str) and len(char) == 1 and "א" <= char <= "ת"
+
+
+def _apply_learned_font_map(font: Any) -> None:
+    """
+    Replaces a font's Hebrew-letter entries with the learned ones. A letter
+    code that was not learned stays unmapped, so pdfminer prints it as
+    `(cid:N)` and the page is read from OCR instead of guessed. Digits that
+    the shipped table turned into letters are restored from the run they sit
+    in: codes with the digits' common width between known digit codes share
+    one offset to ASCII.
+    """
+    entry = LEARNED_FONT_MAPS.get(font_learning_key(font))
+    if not entry:
+        return
+    table = _font_code_table(font)
+    for code in [c for c, u in table.items() if _is_hebrew_letter(u)]:
+        del table[code]
+    table.update(entry["letters"])
+    for code in entry["spaces"]:
+        table[code] = " "
+    digits = {
+        c: u for c, u in table.items()
+        if isinstance(u, str) and len(u) == 1 and u.isascii() and u.isdigit()
+    }
+    widths = getattr(font, "widths", {}) or {}
+    offsets = {ord(u) - c for c, u in digits.items()}
+    if len(digits) >= 3 and len(offsets) == 1:
+        offset = offsets.pop()
+        digit_widths = [round(widths[c]) for c in digits if c in widths]
+        if digit_widths:
+            digit_width = max(set(digit_widths), key=digit_widths.count)
+            for code in range(min(digits) - 6, max(digits) + 1):
+                if code not in table and code in widths and abs(widths[code] - digit_width) <= 3:
+                    table[code] = chr(code + offset)
+
+
+# -- The font's own table over a wrong ToUnicode map (composite fonts) -------
+#
+# An embedded TrueType font keeps its own table of which character each glyph
+# draws, apart from the PDF's /ToUnicode CMap. A real Word export (a national
+# exam specification) shipped a ToUnicode that gave several digits the wrong
+# value -- the page showed 35%, 20% and 2016, the text said 33%, 61% and 6112
+# -- while the font's own table was right.
+
+
+def _codes_the_font_corrects(
+    to_unicode: dict[int, str], font_table: dict[int, str]
+) -> dict[int, str]:
+    """
+    Both arguments map a glyph code to its text: `to_unicode` is what the PDF
+    declares, `font_table` what the embedded font says about the same glyph.
+    Returns only the entries of `to_unicode` that should be replaced.
+    """
+    # The font does not win in general: it holds the unmirrored bracket of a
+    # right-to-left line, and may give a private-use character for a letter.
+    corrections = {}
+    for code, declared in to_unicode.items():
+        actual = font_table.get(code, "")
+        if len(actual) != 1 or actual == declared:
+            continue
+        wrong_digit = "0" <= actual <= "9" and len(declared) == 1 and "0" <= declared <= "9"
+        lost_point = declared == " " and "\u05b0" <= actual <= "\u05c7"
+        if wrong_digit or lost_point:
+            corrections[code] = actual
+    return corrections
+
+
+def _apply_font_table_corrections(font: Any, spec: Any) -> None:
+    from io import BytesIO
+
+    from pdfminer.pdffont import TrueTypeFont
+    from pdfminer.pdftypes import resolve1
+
+    # Only when a glyph code is the font's own glyph number can the two tables
+    # be compared entry by entry.
+    gid_map = resolve1(spec.get("CIDToGIDMap"))
+    if gid_map is not None and getattr(gid_map, "name", None) != "Identity":
+        return
+    fontfile = getattr(font, "fontfile", None)
+    if fontfile is None or "ToUnicode" not in spec:
+        return
+    ttf = TrueTypeFont(font.basefont, BytesIO(fontfile.get_data()))
+    table = font.unicode_map.cid2unichr
+    table.update(
+        _codes_the_font_corrects(table, ttf.create_unicode_map().cid2unichr)
+    )
+
+
+def _install_composite_font_gap_fill() -> None:
+    """Wraps `PDFCIDFont.__init__` the same way as the simple-font patch."""
+    from pdfminer import pdffont
+
+    font_class = pdffont.PDFCIDFont
+    if getattr(font_class, "_composite_gap_fill", False):
+        return
+    original_init = font_class.__init__
+
+    def init_with_gap_fill(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        original_init(self, *args, **kwargs)
+        try:
+            unicode_map = getattr(self, "unicode_map", None)
+            if unicode_map is not None:
+                try:
+                    spec = kwargs["spec"] if "spec" in kwargs else args[1]
+                    _apply_font_table_corrections(self, spec)
+                except Exception:
+                    pass  # most subsets carry no usable table of their own
+                _fill_truncated_run_gaps(unicode_map.cid2unichr)
+                _apply_learned_font_map(self)
+        except Exception:
+            pass
+
+    font_class.__init__ = init_with_gap_fill  # type: ignore[method-assign]
+    font_class._composite_gap_fill = True  # type: ignore[attr-defined]
+
+
 if _dependency_exc_info is None:
     _install_hebrew_glyph_name_priority()
+    _install_composite_font_gap_fill()
 
 
 ACCEPTED_MIME_TYPE_PREFIXES = [
@@ -1088,6 +1309,42 @@ def _to_markdown_table(table: list[list[str]], include_separator: bool = True) -
     return "\n".join(md)
 
 
+def _has_hebrew_letters(chars: list[dict]) -> bool:
+    return any("\u05d0" <= c["text"][:1] <= "\u05ea" for c in chars)
+
+
+def _chars_without_trailing_blanks(chars: list[dict], touch_pt: float = 1.5) -> list[dict]:
+    """
+    The characters minus the blanks that end a run of text. A line of a column
+    often ends in a space character that reaches across the gutter; counted as
+    coverage it hid the gutter of a three-column journal page. A blank inside a
+    line touches ink on both sides and stays: those are what hold a justified
+    line together, and without them gaps that happen to line up between words
+    read as a gutter in single-column text. Rows are found by baseline.
+    """
+    rows: dict[int, list[dict]] = {}
+    for c in chars:
+        rows.setdefault(round(c["bottom"]), []).append(c)
+    kept: list[dict] = []
+    for row in rows.values():
+        row.sort(key=lambda c: c["x0"])
+        inked = [i for i, c in enumerate(row) if c["text"].strip()]
+        for i, c in enumerate(row):
+            if c["text"].strip():
+                kept.append(c)
+                continue
+            before = next((row[j] for j in range(i - 1, -1, -1) if row[j]["text"].strip()), None)
+            after = next((row[j] for j in range(i + 1, len(row)) if row[j]["text"].strip()), None)
+            if (
+                before is not None
+                and after is not None
+                and before["x1"] >= c["x0"] - touch_pt
+                and after["x0"] <= c["x1"] + touch_pt
+            ):
+                kept.append(c)
+    return kept
+
+
 def _detect_column_gutter(page: Any, min_gutter_pt: float = 8.0) -> tuple[float, float] | None:
     """
     Looks for a single page-spanning vertical gap in character coverage
@@ -1121,7 +1378,11 @@ def _detect_column_gutter(page: Any, min_gutter_pt: float = 8.0) -> tuple[float,
     # were interleaved line by line.
     region_x0 = page.bbox[0]
     width = page.bbox[2] - region_x0
-    intervals = sorted((c["x0"], c["x1"]) for c in page.chars)
+    # Hebrew layouts keep the whole-blank rule: they were tuned against it
+    # (and are pinned by the regression suite), and the journal pages this
+    # exists for are left-to-right.
+    gutter_chars = page.chars if _has_hebrew_letters(page.chars) else _chars_without_trailing_blanks(page.chars)
+    intervals = sorted((c["x0"], c["x1"]) for c in gutter_chars)
     merged: list[tuple[float, float]] = []
     for x0, x1 in intervals:
         if merged and x0 <= merged[-1][1]:
@@ -1202,7 +1463,9 @@ def _is_flowing_text_columns(
     kind.
     """
     left_end, right_start = gutter
-    chars = region.chars
+    # Rotated text (a download stamp running up the margin) is a column of
+    # one-letter "lines"; counted as prose lines it outvoted the real text.
+    chars = [c for c in region.chars if c.get("upright", True)]
     non_blank = [c for c in chars if c["text"].strip()]
     if not non_blank:
         return False
@@ -1250,8 +1513,9 @@ def _page_reads_as_columns(page: Any, bands: list[tuple[float, float]]) -> bool:
     if gutter is None or not _is_flowing_text_columns(page, gutter):
         return False
     left_end, right_start = gutter
-    left_lines = _column_side_stats([c for c in page.chars if c["x1"] <= left_end + 0.01])[0]
-    right_lines = _column_side_stats([c for c in page.chars if c["x0"] >= right_start - 0.01])[0]
+    upright = [c for c in page.chars if c.get("upright", True)]
+    left_lines = _column_side_stats([c for c in upright if c["x1"] <= left_end + 0.01])[0]
+    right_lines = _column_side_stats([c for c in upright if c["x0"] >= right_start - 0.01])[0]
     return min(left_lines, right_lines) >= 2 * len(bands)
 
 
@@ -1361,6 +1625,15 @@ def _mark_list_tabs(page: Any) -> None:
         ]
         if not any(_RTL_CHAR_PATTERN.search(c["text"]) for c in same_line):
             continue
+        # The marker is text after all, drawn under the tab: it needs no
+        # second one.
+        if any(
+            c["text"] in _LIST_MARKER_CHARS
+            and c["x0"] < tab["x1"]
+            and c["x1"] > tab["x0"]
+            for c in same_line
+        ):
+            continue
         right_gap = min(
             (c["x0"] - tab["x1"] for c in same_line if c["x0"] >= tab["x1"] - 0.5),
             default=float("inf"),
@@ -1381,6 +1654,64 @@ def _mark_list_tabs(page: Any) -> None:
             and nearest_left["text"] not in _LIST_MARKER_CHARS
         ):
             tab["text"] = "•"
+
+
+def _split_letter_mark_chars(page: Any) -> None:
+    """
+    Splits a glyph that is a letter and its points into the letter and one
+    zero-width character per point, in place, so the points are handled as
+    every other point is (`_snap_marks_to_letters`).
+
+    Some fonts draw a letter with a point as one glyph that the PDF maps to
+    two characters: `שׂ`, a shin with its sin dot, in a title's font. Turning
+    the line round for right-to-left reading reversed the pair, which put the
+    dot in front of its shin, on the sheva before it: `מְׂשַחקים` for
+    `מְשַׂחקים`. As a separate mark in front of its letter, the dot comes out
+    behind it, as every other point does.
+    """
+    chars = page.chars
+    for char in list(chars):
+        text = char["text"]
+        if len(text) < 2 or not _HEBREW_LETTER_RE.fullmatch(text[0]):
+            continue
+        if not all(_HEBREW_MARK_RE.fullmatch(ch) for ch in text[1:]):
+            continue
+        middle = (char["x0"] + char["x1"]) / 2
+        char["text"] = text[0]
+        for mark_text in text[1:]:
+            chars.append({**char, "text": mark_text, "x0": middle, "x1": middle})
+
+
+# Points that sit above their letter: holam, shin dot, sin dot.
+_ABOVE_LETTER_MARKS = "\u05b9\u05c1\u05c2"
+
+
+def _lower_raised_mark(mark: dict, letters_by_row: dict[int, list[dict]]) -> None:
+    """
+    Moves a point drawn well above its letter down to that letter's line, in
+    place. Some fonts raise the shin dot and the holam by most of a line, so
+    the point's box overlaps the line above more than its own, and it came
+    out as a line of bare points between the two. Only a point with no letter
+    level with it is moved, to a letter under it, 0.5 to 0.9 of the type size
+    lower (measured: 0.72).
+    """
+    if mark["text"] not in _ABOVE_LETTER_MARKS:
+        return
+    x, size = mark["x0"], mark["size"]
+    row = round(mark["top"] / 4)
+    reach = int(size / 4) + 1
+    near = [
+        letter
+        for r in range(row - 1, row + reach + 1)
+        for letter in letters_by_row.get(r, ())
+        if letter["x0"] - 0.5 <= x <= letter["x1"] + 0.5
+    ]
+    if any(abs(letter["top"] - mark["top"]) < 0.3 * size for letter in near):
+        return
+    under = [c for c in near if 0.5 * size < c["top"] - mark["top"] < 0.9 * size]
+    if under:
+        for key in ("top", "bottom", "doctop"):
+            mark[key] = under[0][key]
 
 
 def _snap_marks_to_letters(page: Any) -> None:
@@ -1428,6 +1759,7 @@ def _snap_marks_to_letters(page: Any) -> None:
         if _HEBREW_LETTER_RE.fullmatch(c["text"]) and c["x1"] - c["x0"] >= 0.1:
             letters_by_row.setdefault(round(c["top"] / 4), []).append(c)
     for mark in marks:
+        _lower_raised_mark(mark, letters_by_row)
         row = round(mark["top"] / 4)
         same_line = [
             letter
@@ -1441,7 +1773,14 @@ def _snap_marks_to_letters(page: Any) -> None:
             (letter for letter in same_line if letter["x0"] >= x), key=lambda c: c["x0"]
         )
         base = None
-        if len(hosts) == 1:
+        # A mark at a letter's left edge, to the width of a rounding error, is
+        # that letter's: Word writes each point at its letter's origin. The
+        # letter on the left ends in the same place, a hair further, and
+        # counted as the host (`שהמשחַקים` for `שהמשַחקים`).
+        at_origin = [letter for letter in same_line if abs(letter["x0"] - x) < 0.05]
+        if len(at_origin) == 1:
+            base = at_origin[0]
+        elif len(hosts) == 1:
             host = hosts[0]
             beside = (
                 on_right[0] if on_right and on_right[0]["x0"] - host["x1"] < 1.0 else None
@@ -1460,6 +1799,544 @@ def _snap_marks_to_letters(page: Any) -> None:
         if base is not None:
             mark["x0"] = base["x0"] - 0.01
             mark["x1"] = base["x1"]
+
+
+def _turned_page_degrees(page: Any) -> int | None:
+    """
+    Returns the clockwise rotation (90 or 270) that stands a page upright when
+    almost all of its text runs sideways, or None for any other page.
+
+    A table too wide for the sheet is often laid out turned on its side on a
+    portrait page: the PDF itself says nothing (no /Rotate), only the text
+    matrices do. The margin-label lift bails out on such a page ("a turned
+    table is left as it is"), and nothing downstream reads sideways text, so
+    the page lost its words or went to OCR.
+
+    A page counts as turned when at least 90% of at least 40 characters are
+    sideways and they all read the same way: upwards needs the page turned
+    90 degrees clockwise, downwards 270.
+    """
+    chars = page.chars
+    if len(chars) < 40:
+        return None
+    up = sum(1 for c in chars if abs(c["matrix"][0]) < 0.01 and c["matrix"][1] > 0.01)
+    down = sum(1 for c in chars if abs(c["matrix"][0]) < 0.01 and c["matrix"][1] < -0.01)
+    if up >= 0.9 * len(chars):
+        return 90
+    if down >= 0.9 * len(chars):
+        return 270
+    return None
+
+
+def _stand_page_upright(pdf: Any, page: Any) -> Any:
+    """
+    Returns the page re-read as if the file had asked for it to be displayed
+    turned (see `_turned_page_degrees`), or the page itself when it is not a
+    turned one or cannot be turned. Everything after this point -- lines,
+    columns, tables, right-to-left repair -- then sees ordinary upright text.
+    """
+    try:
+        degrees = _turned_page_degrees(page)
+        if degrees is None:
+            return page
+        page_obj = page.page_obj
+        page_obj.attrs["Rotate"] = (page.rotation + degrees) % 360
+        page_obj.rotate = page_obj.attrs["Rotate"]
+        turned = type(page)(
+            pdf,
+            page_obj,
+            page_number=page.page_number,
+            initial_doctop=page.initial_doctop,
+        )
+        return turned
+    except Exception:
+        return page
+
+
+def _lift_footnotes(page: Any) -> list[str]:
+    """
+    Takes the footnotes off the foot of the page and returns them as
+    `[^n]: text` lines, to be written after the page's text. Read with the
+    body, a footnote's lines were threaded between the last lines of a
+    paragraph and its raised number was taken for a number in the text.
+
+    Footnotes are the lowest run of lines in the bottom 40% of the page, each
+    set in type at most 0.9 times the page's usual size. A line is the
+    characters whose vertical centres lie within about half a letter of each
+    other, so a raised number (which sits higher than its line) stays with it.
+    The number is the run of small digits (or a star) at one end of a line;
+    a line without one goes on the note above. A block of small lines with no
+    number in it is a running footer and is left where it is.
+    """
+    chars = [c for c in page.chars if c.get("upright", True) and c["text"].strip()]
+    if len(chars) < 40:
+        return []
+    sizes = sorted(c["size"] for c in chars)
+    body = sizes[len(sizes) // 2]
+
+    placed = sorted(
+        (((c["top"] + c["bottom"]) / 2, c) for c in chars), key=lambda item: item[0]
+    )
+    lines: list[list[tuple[float, dict]]] = []
+    for item in placed:
+        if lines and item[0] - lines[-1][-1][0] <= 0.6 * item[1]["size"] + 2:
+            lines[-1].append(item)
+        else:
+            lines.append([item])
+
+    foot: list[list[dict]] = []
+    for line in reversed(lines):
+        members = [c for _cy, c in line]
+        size = sorted(c["size"] for c in members)[len(members) // 2]
+        top = min(c["top"] for c in members)
+        if size <= 0.9 * body and top > 0.6 * page.height and len(members) >= 3:
+            foot.append(members)
+        else:
+            break
+    if not foot:
+        return []
+    foot.reverse()
+
+    taken = {id(c) for members in foot for c in members}
+    entries: list[tuple[str | None, str]] = []
+    for members in foot:
+        line_size = sorted(c["size"] for c in members)[len(members) // 2]
+        # The line's own spaces: blank characters level with it, between its ends.
+        line_top = min(c["top"] for c in members)
+        line_bottom = max(c["bottom"] for c in members)
+        left = min(c["x0"] for c in members)
+        right = max(c["x1"] for c in members)
+        spaces = [
+            c
+            for c in page.chars
+            if not c["text"].strip()
+            and line_top - 1 <= (c["top"] + c["bottom"]) / 2 <= line_bottom + 1
+            and left <= c["x0"] <= right
+        ]
+        members = sorted(members + spaces, key=lambda c: c["x0"])
+        while members and not members[-1]["text"].strip():
+            members.pop()
+        while members and not members[0]["text"].strip():
+            members.pop(0)
+        if not members:
+            continue
+
+        def is_mark(c: dict) -> bool:
+            return c["size"] < 0.8 * line_size and (c["text"].isdigit() or c["text"] == "*")
+
+        label = ""
+        if is_mark(members[-1]):
+            while members and is_mark(members[-1]):
+                label = members.pop()["text"] + label
+        elif is_mark(members[0]):
+            while members and is_mark(members[0]):
+                label += members.pop(0)["text"]
+        text = ""
+        last = None
+        for c in members:
+            if last is not None and not text.endswith(" "):
+                gap = c["x0"] - last["x1"]
+                if gap > 0.35 * c["size"]:
+                    text += " "
+            text += c["text"]
+            last = c
+        text = _strip_pua(text.strip())
+        if text:
+            entries.append((label or None, text))
+    # A running footer is small text at the foot too: only a block with a
+    # raised number or star in it is footnotes.
+    if not any(label for label, _text in entries):
+        return []
+
+    fixed = _fix_hebrew_extraction("\n".join(t for _l, t in entries), tidy=True).split("\n")
+    notes: list[list[str | None]] = []
+    for (label, _raw), text in zip(entries, fixed):
+        text = re.sub(r" {2,}", " ", text).strip()
+        if label is not None or not notes:
+            notes.append([label, text])
+        else:
+            notes[-1][1] = f"{notes[-1][1]} {text}"
+    # The spaces between their words go with them.
+    lo = min(c["top"] for members in foot for c in members) - 1
+    hi = max(c["bottom"] for members in foot for c in members) + 1
+    page.objects["char"] = [
+        c
+        for c in page.chars
+        if id(c) not in taken
+        and not (not c["text"].strip() and lo <= (c["top"] + c["bottom"]) / 2 <= hi)
+    ]
+    return [f"[^{label}]: {text}" if label else text for label, text in notes]
+
+
+def _lift_tilted_notes(page: Any) -> list[str]:
+    """
+    Takes text set at a slight angle off the page and returns it as quoted
+    blocks, one per note. A sticky note or a pinned card is drawn a few
+    degrees off the horizontal, and its text was lost: the characters are not
+    in line by height, so every reading of the page either scattered them or
+    left them out.
+
+    The characters of one angle are turned back by that angle, grouped into
+    lines and then into notes (a clear gap between lines starts another),
+    each read like any other lines of text. A first line set larger than the
+    rest, or bold, is the note's title.
+    """
+    chars = page.chars
+    tilted = []
+    for c in chars:
+        a, b = c["matrix"][0], c["matrix"][1]
+        if abs(a) < 0.3 or abs(b) < 0.005:
+            continue
+        angle = math.degrees(math.atan2(b, a))
+        if 0.3 <= abs(angle) <= 25:
+            tilted.append((c, angle))
+    if len(tilted) < 20:
+        return []
+
+    by_angle: dict[float, list[dict]] = {}
+    for c, angle in tilted:
+        by_angle.setdefault(round(angle * 2) / 2, []).append(c)
+
+    blocks: list[str] = []
+    lifted: set[int] = set()
+    for angle, group in sorted(by_angle.items()):
+        if len(group) < 20:
+            continue
+        theta = math.radians(angle)
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        placed = []
+        for c in group:
+            cx, cy = (c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2
+            placed.append((cx * cos_t - cy * sin_t, cx * sin_t + cy * cos_t, c))
+        size = sorted(c["size"] for c in group)[len(group) // 2]
+        placed.sort(key=lambda item: item[1])
+        lines: list[list[tuple[float, float, dict]]] = []
+        for item in placed:
+            if lines and item[1] - lines[-1][-1][1] <= 0.6 * size:
+                lines[-1].append(item)
+            else:
+                lines.append([item])
+        # Notes: a line gap of over three letter heights starts another note.
+        notes: list[list[list[tuple[float, float, dict]]]] = []
+        for line in lines:
+            y = sum(item[1] for item in line) / len(line)
+            if notes and y - notes[-1][-1][0][1] <= 3 * size:
+                notes[-1].append(line)
+            else:
+                notes.append([line])
+        for note in notes:
+            note_text = _note_markdown(note, size)
+            if note_text:
+                blocks.append(note_text)
+        lifted.update(id(c) for c in group)
+    if not lifted:
+        return []
+    page.objects["char"] = [c for c in chars if id(c) not in lifted]
+    return blocks
+
+
+def _note_markdown(note: list[list[tuple[float, float, dict]]], body_size: float) -> str:
+    """One tilted note, its lines in reading order, as a Markdown quote."""
+    paragraphs: list[list[str]] = [[]]
+    title: str | None = None
+    previous_y: float | None = None
+    gaps = []
+    ys = []
+    for line in note:
+        ys.append(sum(item[1] for item in line) / len(line))
+    gaps = [b - a for a, b in zip(ys, ys[1:])]
+    usual = sorted(gaps)[len(gaps) // 2] if gaps else 0.0
+    for index, line in enumerate(note):
+        line.sort(key=lambda item: item[0])
+        text = ""
+        last = None
+        for x, _y, c in line:
+            if last is not None and c["text"] != " " and not text.endswith(" "):
+                gap = (x - last[0]) - ((c["x1"] - c["x0"]) + (last[1]["x1"] - last[1]["x0"])) / 2
+                if gap > 0.35 * c["size"]:
+                    text += " "
+            text += c["text"]
+            last = (x, c)
+        text = _strip_pua(text.strip())
+        if not text:
+            continue
+        sizes = [c["size"] for _x, _y, c in line]
+        bold = all("bold" in c["fontname"].lower() for _x, _y, c in line)
+        if index == 0 and (max(sizes) > body_size * 1.1 or bold) and len(note) > 1:
+            title = text
+            previous_y = ys[index]
+            continue
+        # A larger gap than the usual line gap starts a paragraph.
+        if previous_y is not None and usual and ys[index] - previous_y > 1.5 * usual and paragraphs[-1]:
+            paragraphs.append([])
+        paragraphs[-1].append(text)
+        previous_y = ys[index]
+    # One reading for the whole note: a short title has no vote of its own on
+    # which way round its letters are, the lines under it do (the same as
+    # `_fix_hebrew_extraction` does for the lines of a page).
+    flat = ([title] if title else []) + [line for lines in paragraphs for line in lines]
+    fixed = _fix_hebrew_extraction("\n".join(flat), tidy=True).split("\n") if flat else []
+    if title:
+        title = fixed.pop(0).strip()
+    body = []
+    for lines in paragraphs:
+        if lines:
+            body.append(re.sub(r" {2,}", " ", " ".join(fixed[: len(lines)])).strip())
+            del fixed[: len(lines)]
+    parts = ([f"**{title}**"] if title else []) + [b for b in body if b]
+    if not parts:
+        return ""
+    return "\n>\n".join("> " + part for part in parts)
+
+
+def _lift_shaded_boxes(page: Any) -> list[str]:
+    """
+    Takes the text of a shaded callout box off the page and returns it as a
+    quoted block, one per box. Left in place, a box beside or between
+    paragraphs was read line by line with them, its sentences broken by the
+    lines of the text next to it.
+
+    A box is a filled shape of 5% to 30% of the page, at least 80 points on a
+    side, with at least 25 letters set inside it. A smaller shape is a table
+    cell or a bullet; a larger one is the page's own background. Shapes that
+    lie over each other (a box and its shadow) count once, the larger.
+    """
+    # A title page's lettering sits on shapes of its own; it is the title, not a note.
+    if getattr(page, "page_number", None) == 1:
+        return []
+    page_area = page.width * page.height
+    if page_area <= 0:
+        return []
+    shapes = []
+    for shape in list(page.rects) + list(page.curves):
+        width, height = shape["x1"] - shape["x0"], shape["bottom"] - shape["top"]
+        if (
+            shape.get("fill")
+            and width >= 80
+            and height >= 80
+            and 0.05 * page_area <= width * height <= 0.30 * page_area
+        ):
+            shapes.append((width * height, shape))
+    shapes.sort(key=lambda item: -item[0])
+    boxes: list[dict] = []
+    for _area, shape in shapes:
+        if not any(
+            _overlap_share(shape, other) > 0.6 for other in boxes
+        ):
+            boxes.append(shape)
+
+    # A page of cards or tiles (three or more shapes) is a layout, read as
+    # columns elsewhere; a callout page has one or two.
+    if len(boxes) > 2:
+        return []
+
+    chars = page.chars
+    taken: set[int] = set()
+    blocks: list[tuple[float, str]] = []
+    for box in boxes:
+        # Text that runs across the edge of the shape is not set in it: the
+        # shape is a background or a divider, and what lies on it is part of
+        # the page's own lines.
+        straddling = [
+            c
+            for c in chars
+            if c["text"].strip()
+            and c["x0"] < box["x1"]
+            and c["x1"] > box["x0"]
+            and c["top"] < box["bottom"]
+            and c["bottom"] > box["top"]
+            and not (
+                box["x0"] - 2 <= c["x0"]
+                and c["x1"] <= box["x1"] + 2
+                and box["top"] - 2 <= c["top"]
+                and c["bottom"] <= box["bottom"] + 2
+            )
+        ]
+        if len(straddling) > 3:
+            continue
+        inside = [
+            c
+            for c in chars
+            if id(c) not in taken
+            and box["x0"] - 2 <= (c["x0"] + c["x1"]) / 2 <= box["x1"] + 2
+            and box["top"] - 2 <= (c["top"] + c["bottom"]) / 2 <= box["bottom"] + 2
+            and c["text"].strip()
+        ]
+        if len(inside) < 25:
+            continue
+        # Pointed text has its own repair of split letters and points; set in a
+        # box it came out with its points moved and its lines run together.
+        if any(re.search("[\u05b0-\u05c7]", c["text"]) for c in inside):
+            continue
+        with_spaces = [
+            c
+            for c in chars
+            if id(c) not in taken
+            and box["x0"] - 2 <= (c["x0"] + c["x1"]) / 2 <= box["x1"] + 2
+            and box["top"] - 2 <= (c["top"] + c["bottom"]) / 2 <= box["bottom"] + 2
+        ]
+        size = sorted(c["size"] for c in inside)[len(inside) // 2]
+        placed = sorted(
+            (((c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2, c) for c in with_spaces),
+            key=lambda item: item[1],
+        )
+        lines: list[list[tuple[float, float, dict]]] = []
+        for item in placed:
+            if lines and item[1] - lines[-1][-1][1] <= 0.6 * size:
+                lines[-1].append(item)
+            else:
+                lines.append([item])
+        text = _note_markdown(lines, size)
+        if text:
+            blocks.append((box["top"], text))
+            taken.update(id(c) for c in with_spaces)
+    if not taken:
+        return []
+    page.objects["char"] = [c for c in chars if id(c) not in taken]
+    return [text for _top, text in sorted(blocks)]
+
+
+def _overlap_share(a: dict, b: dict) -> float:
+    """The share of the smaller shape that the two have in common."""
+    width = min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
+    height = min(a["bottom"], b["bottom"]) - max(a["top"], b["top"])
+    if width <= 0 or height <= 0:
+        return 0.0
+    smaller = min(
+        (a["x1"] - a["x0"]) * (a["bottom"] - a["top"]),
+        (b["x1"] - b["x0"]) * (b["bottom"] - b["top"]),
+    )
+    return (width * height) / smaller if smaller > 0 else 0.0
+
+
+def _lift_margin_labels(page: Any) -> list[str]:
+    """
+    Takes sideways text in the page's left or right margin off the page and
+    returns it, one line per label. Left in place it was read as horizontal
+    text, one letter to a line, through the middle of the body.
+
+    Only for a label: a page with sideways text anywhere else, or much of it
+    (a turned table), is left as it is.
+    """
+    chars = page.chars
+    sideways = [
+        c for c in chars if abs(c["matrix"][0]) < 0.01 and abs(c["matrix"][1]) > 0.01
+    ]
+    # Up to 40%: a page that is mostly sideways is stood upright first
+    # (`_stand_page_upright`), so what is left here is a label on a sparse page.
+    if not sideways or len(sideways) > 0.4 * len(chars):
+        return []
+    left, _top, right, _bottom = page.bbox
+    margin = 0.12 * (right - left)
+    if any(left + margin < c["x1"] and c["x0"] < right - margin for c in sideways):
+        return []
+
+    # One label is one line of text, and a line set in two sizes (a large
+    # initial letter) has its letters at different x: grouping by x0 cut such
+    # a label into one fragment per size. Characters whose centres are within
+    # half a letter of each other are one line.
+    columns: dict[tuple[float, bool], list[dict]] = {}
+    for reads_upwards in (True, False):
+        group = sorted(
+            (c for c in sideways if (c["matrix"][1] > 0) == reads_upwards),
+            key=lambda c: (c["x0"] + c["x1"]) / 2,
+        )
+        start = 0.0
+        last_centre = None
+        for c in group:
+            centre = (c["x0"] + c["x1"]) / 2
+            if last_centre is None or centre - last_centre > 0.5 * max(
+                c.get("size") or (c["x1"] - c["x0"]), 1.0
+            ):
+                start = centre
+            columns.setdefault((round(start, 1), reads_upwards), []).append(c)
+            last_centre = centre
+    labels = []
+    for (_x, reads_upwards), column in sorted(columns.items()):
+        # Sorted by position, so this is the order the eye sees, left to right
+        # for a reader who turns the page.
+        column.sort(key=lambda c: c["top"], reverse=reads_upwards)
+        text = "".join(c["text"] for c in column).strip()
+        if _RTL_CHAR_PATTERN.search(text):
+            text = _visual_to_logical(text, rtl_context=True) or text
+        if text:
+            labels.append(text)
+    lifted = {id(c) for c in sideways}
+    page.objects["char"] = [c for c in chars if id(c) not in lifted]
+    return labels
+
+
+def _align_mixed_size_baselines(page: Any) -> None:
+    """
+    Gives the characters of one baseline one common top and bottom, when they
+    are set in more than one size. A title with a large first letter on each
+    word has the large letters' tops well above the small ones, and a line is
+    found by the tops: the large letters came out as a line of their own, the
+    rest as another, both read backwards.
+
+    Only a baseline whose tops differ by over 2.5 points is touched; text in
+    one size, and superscripts (their own baseline), are left as they are.
+    """
+    by_baseline: dict[tuple[int, int], list[dict]] = {}
+    for c in page.chars:
+        if not c.get("upright", True):
+            continue
+        try:
+            baseline = round(c["matrix"][5])
+        except (KeyError, IndexError, TypeError):
+            continue
+        by_baseline.setdefault((baseline, round(c["x0"] / 400)), []).append(c)
+    for group in by_baseline.values():
+        sizes = {round(c["size"]) for c in group}
+        top = min(c["top"] for c in group)
+        if len(sizes) < 2 or max(c["top"] for c in group) - top <= 2.5:
+            continue
+        bottom = max(c["bottom"] for c in group)
+        for c in group:
+            c["doctop"] += top - c["top"]
+            c["top"] = top
+            c["bottom"] = bottom
+
+
+def _swap_reversed_brackets(text: str) -> str:
+    """
+    The text with the brackets of a Latin line turned the right way round where
+    they are reversed: `)2000(` for `(2000)`. A Latin reference set inside
+    right-to-left text can come with its brackets mirrored in the file itself,
+    which nothing about the letters corrects.
+
+    Only a line with no Hebrew letters. Brackets that pair up normally are
+    left alone; what is left over, a closer that opens nothing and an opener
+    that closes nothing, is a reversed pair when the leftovers alternate
+    closer, opener, closer, opener. A list marker (`1)`) leaves one closer on
+    its own and stays.
+    """
+    out = []
+    for line in text.split("\n"):
+        if _RTL_CHAR_PATTERN.search(line) or ")" not in line:
+            out.append(line)
+            continue
+        chars = list(line)
+        for opener, closer in (("(", ")"), ("[", "]")):
+            stack: list[int] = []
+            leftovers: list[int] = []
+            for i, ch in enumerate(chars):
+                if ch == opener:
+                    stack.append(i)
+                elif ch == closer:
+                    if stack:
+                        stack.pop()
+                    else:
+                        leftovers.append(i)
+            leftovers = sorted(leftovers + stack)
+            if len(leftovers) >= 2 and len(leftovers) % 2 == 0 and all(
+                chars[i] == (closer if k % 2 == 0 else opener)
+                for k, i in enumerate(leftovers)
+            ):
+                for i in leftovers:
+                    chars[i] = opener if chars[i] == closer else closer
+        out.append("".join(chars))
+    return "\n".join(out)
 
 
 def _drop_overlapped_spaces(page: Any) -> Any:
@@ -1669,6 +2546,91 @@ def _detect_row_bands(page: Any, min_gap_pt: float = 12.0) -> list[tuple[float, 
     return bands
 
 
+# The page-wide tolerance, set by `_extract_plain_page_text` before it crops the
+# page into bands and columns: a single band holds too few characters for
+# `_word_gap_tolerance` to judge, and would fall back to the default.
+_region_x_tolerance: list[float] = [3.0]
+
+
+def _word_gap_tolerance(page: Any) -> float:
+    """
+    Returns the x_tolerance (pt) for reading words off this page: pdfplumber's
+    default 3, or 1.5 when the page's word gaps are narrower than that.
+
+    Some generators (Word exports among them) write no space character
+    between words and leave only a gap of about 2.5-2.9pt at 11pt. pdfplumber
+    joins characters closer than `x_tolerance`, so with the default 3 every
+    such word gap was swallowed: whole lines came out as one word, and the
+    Hebrew line fixer, seeing no word boundaries, reversed or garbled them.
+
+    The lower value is used only when the page's letter gaps and word gaps
+    are cleanly separated: nearly all neighbouring letters touch (gap under
+    0.3pt), none sit in between (0.5-1.5pt), and a real population of gaps
+    lies in 1.5-3pt (measured: 11,412 / 0 / 1,185 on the document that
+    showed this). Letter-spaced headings, which put every gap in that range,
+    fail the first test and keep the default.
+    """
+    forced = os.environ.get("MARKITDOWN_PDF_X_TOLERANCE")
+    if forced:
+        # Set by convert_driver's repair pass, which retries a document that
+        # failed validation with other word-gap settings.
+        try:
+            return float(forced)
+        except ValueError:
+            pass
+    rows: dict[int, list[dict]] = {}
+    for c in page.chars:
+        if c["text"].strip():
+            rows.setdefault(round(c["top"]), []).append(c)
+    touching = middle = narrow_word = 0
+    for chars in rows.values():
+        chars.sort(key=lambda c: c["x0"])
+        for a, b in zip(chars, chars[1:]):
+            gap = b["x0"] - a["x1"]
+            if gap < 0.3:
+                touching += 1
+            elif gap < 0.5:
+                pass
+            elif gap < 1.5:
+                middle += 1
+            elif gap <= 3.0:
+                narrow_word += 1
+    if narrow_word >= 20 and middle * 10 <= narrow_word and touching >= 3 * narrow_word:
+        return 1.5
+    return 3.0
+
+
+def _extract_column_zones_text(region: Any) -> str | None:
+    """
+    For a column that was itself split off a page (so it may hold two further
+    columns) but shows no gutter of its own because something wider crosses
+    it: a table spanning columns 1 and 2 of a three-column journal page hides
+    their gutter from the whole-height test, and the two columns then came out
+    interleaved line by line above the table. Cuts the region into row bands,
+    reads each stretch of bands whose columns line up (`_join_column_bands`)
+    as columns, and everything else as it is. None when the region has no
+    such stretch, so a region without one is read exactly as before.
+    """
+    if _has_hebrew_letters(region.chars):
+        return None
+    bands = _detect_row_bands(region)
+    if len(bands) < 2:
+        return None
+    zones = _join_column_bands(region, bands)
+    x0, _top, x1, _bottom = region.bbox
+    zone_regions = [region.crop((x0, t, x1, b)) for t, b in zones]
+    if not any(_detect_column_gutter(r) is not None for r in zone_regions):
+        return None
+    texts = []
+    for r in zone_regions:
+        text = _extract_region_text(r, depth=0) if _detect_column_gutter(r) is not None else (
+            r.extract_text(x_tolerance=_region_x_tolerance[0]) or ""
+        ).strip()
+        if text:
+            texts.append(text)
+    return "\n\n".join(texts) or None
+
+
 def _extract_region_text(region: Any, depth: int = 0, max_depth: int = 2) -> str:
     """
     Extracts one region's (a page, or a crop of one) text, recursively
@@ -1693,7 +2655,11 @@ def _extract_region_text(region: Any, depth: int = 0, max_depth: int = 2) -> str
     gutter = _detect_column_gutter(region) if depth < max_depth else None
     sidebar = _detect_sidebar_gutter(region) if gutter is None and depth < max_depth else None
     if gutter is None and sidebar is None:
-        return (region.extract_text() or "").strip()
+        if depth > 0:
+            banded = _extract_column_zones_text(region)
+            if banded is not None:
+                return banded
+        return (region.extract_text(x_tolerance=_region_x_tolerance[0]) or "").strip()
 
     narrow_side = None
     if gutter is not None:
@@ -1762,6 +2728,7 @@ def _extract_plain_page_text(page: Any) -> str | None:
     (`_page_reads_as_columns`), and a heading band is joined to the
     column band right under it (`_join_column_bands`).
     """
+    _region_x_tolerance[0] = _word_gap_tolerance(page)
     bands = _detect_row_bands(page)
     if (
         len(bands) == 1
@@ -1769,7 +2736,7 @@ def _extract_plain_page_text(page: Any) -> str | None:
         and _detect_sidebar_gutter(page) is None
     ):
         # No band signal, no column signal: identical to prior behavior.
-        return page.extract_text()
+        return page.extract_text(x_tolerance=_region_x_tolerance[0])
 
     if len(bands) > 1 and _page_reads_as_columns(page, bands):
         return _extract_region_text(page) or None
@@ -1787,6 +2754,33 @@ def _extract_plain_page_text(page: Any) -> str | None:
     ]
     combined = "\n\n".join(band_texts)
     return combined or None
+
+
+# A bullet at either end of a cell's line: first in left-to-right text, last in
+# the visual order of Hebrew. The two private-use characters are the round and
+# square bullets of the Symbol and Wingdings fonts.
+_CELL_BULLET_RE = re.compile(r"^\s*[•●▪\uf0b7\uf0a7]\s*|\s*[•●▪\uf0b7\uf0a7]\s*$")
+
+
+def _join_cell_lines(lines: list[str], bulleted: list[bool]) -> str:
+    """
+    A cell's lines as one line of Markdown. With two bulleted points or more,
+    each starts its own line (`<br>`, since a table row cannot be broken);
+    run together, a list of eight topics read as one sentence.
+    """
+    if sum(bulleted) < 2:
+        return " ".join(
+            "• " + line if mark else line for line, mark in zip(lines, bulleted)
+        ).strip()
+    items: list[str] = []
+    for line, mark in zip(lines, bulleted):
+        if mark:
+            items.append("• " + line.strip())
+        elif items:
+            items[-1] += " " + line.strip()
+        else:
+            items.append(line.strip())
+    return "<br>".join(items)
 
 
 def _markdown_table_from_cells(rows: list[list[str | None]]) -> str:
@@ -1811,12 +2805,18 @@ def _markdown_table_from_cells(rows: list[list[str | None]]) -> str:
         return ""
 
     num_cols = max(len(row) for row in rows)
-    raw = [
-        [
-            _strip_pua((row[i] or "").strip()).split("\n") if i < len(row) else [""]
-            for i in range(num_cols)
-        ]
+    split = [
+        [(row[i] or "").strip().split("\n") if i < len(row) else [""] for i in range(num_cols)]
         for row in rows
+    ]
+    # Noted before the private-use bullets are stripped as noise.
+    marks = [
+        [[bool(_CELL_BULLET_RE.search(line)) for line in cell] for cell in row]
+        for row in split
+    ]
+    raw = [
+        [[_strip_pua(_CELL_BULLET_RE.sub("", line)) for line in cell] for cell in row]
+        for row in split
     ]
     # Each line of a cell is fixed as a line of its own and the lines are
     # joined afterwards: joined first, a two-line cell was turned round as a
@@ -1826,7 +2826,11 @@ def _markdown_table_from_cells(rows: list[list[str | None]]) -> str:
     fixed_flat = _fix_hebrew_extraction("\n".join(flat), tidy=True).split("\n")
     fixed_it = iter(fixed_flat)
     cleaned = [
-        [" ".join(next(fixed_it) for _ in cell).strip() for cell in row] for row in raw
+        [
+            _join_cell_lines([next(fixed_it) for _ in cell], bulleted)
+            for cell, bulleted in zip(row, row_marks)
+        ]
+        for row, row_marks in zip(raw, marks)
     ]
     return _defer_table(cleaned)
 
@@ -1851,7 +2855,10 @@ def _find_rule_segment_grids(page: Any) -> list[tuple[list[float], list[float]]]
     # Only rules on the page itself: a page's drawing can reach past its
     # visible box, and cropping a table found out there raises.
     page_x0, page_top, page_x1, page_bottom = page.bbox
-    by_height: dict[float, list[tuple[float, float]]] = {}
+    # Rules and cell backgrounds are gathered apart: a background that starts
+    # where a rule is drawn overlaps it, which ended the run of segments and
+    # lost that row edge (the header rows of an exam specification's tables).
+    by_height: dict[tuple[int, bool], list[tuple[float, float]]] = {}
     for rect in page.rects:
         if not (
             page_x0 <= rect["x0"] and rect["x1"] <= page_x1
@@ -1864,11 +2871,12 @@ def _find_rule_segment_grids(page: Any) -> list[tuple[list[float], list[float]]]
             continue
         edges = [rect["top"]] if height <= 3 else [rect["top"], rect["bottom"]]
         for y in edges:
-            by_height.setdefault(round(y), []).append((rect["x0"], rect["x1"]))
+            key = (round(y), height <= 3)
+            by_height.setdefault(key, []).append((rect["x0"], rect["x1"]))
 
     # Each height's runs of end-to-end segments, keyed by where they break.
     grids: dict[tuple[float, ...], list[float]] = {}
-    for y, spans in sorted(by_height.items()):
+    for (y, _is_rule), spans in sorted(by_height.items()):
         spans.sort()
         run = [spans[0]]
         for span in spans[1:] + [(float("inf"), float("inf"))]:
@@ -1935,6 +2943,149 @@ def _extract_layout_box_text(page: Any, columns: list[float], top: float, bottom
     return "\n\n".join(blocks)
 
 
+# A table of multi-line cells with more than this share of empty cells is
+# taken for a layout grid, not a table; see `_extract_page_with_line_tables`.
+_DENSE_TABLE_MAX_EMPTY_FRACTION = 0.6
+
+
+def _extract_contents_page(page: Any) -> str | None:
+    """
+    A table-of-contents page as a nested list, or None for any other page.
+
+    A contents page is rows with a page number at one end, the entry in the
+    middle and, in a third column, the name of the section the entries belong
+    to. Read as text the three columns were interleaved, the entries torn
+    across table cells and the section names turned backwards; read as a
+    table the empty cells outnumbered the full ones.
+
+    A page counts when at least eight rows end in a lone number, the numbers
+    never go down, and the rows are at least half the page's rows. Entries
+    that wrap onto a second line carry their number on the last line.
+    """
+    words = page.extract_words(keep_blank_chars=True, x_tolerance=3, y_tolerance=3)
+    words = [w for w in words if w["text"].strip()]
+    if len(words) < 12:
+        return None
+    words.sort(key=lambda w: (w["top"] + w["bottom"]) / 2)
+    rows: list[list[dict]] = []
+    for w in words:
+        centre = (w["top"] + w["bottom"]) / 2
+        if rows and centre - sum((x["top"] + x["bottom"]) / 2 for x in rows[-1]) / len(rows[-1]) <= 5:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+    for row in rows:
+        row.sort(key=lambda w: w["x0"])
+
+    width = page.width
+    def lone_number(row: list[dict]) -> tuple[dict, str] | None:
+        # The number sits alone at one end of the row, set apart by a gap.
+        if len(row) < 2:
+            return None
+        for end, neighbour, side in ((row[0], row[1], "left"), (row[-1], row[-2], "right")):
+            gap = neighbour["x0"] - end["x1"] if side == "left" else end["x0"] - neighbour["x1"]
+            if re.fullmatch(r"\d{1,4}", end["text"].strip()) and gap >= 30:
+                return end, side
+        return None
+
+    numbered = [(i, lone_number(row)) for i, row in enumerate(rows)]
+    numbered = [(i, found) for i, found in numbered if found]
+    if len(numbered) >= 8:
+        # The page's own number, in a box in the margin, sits on whatever row
+        # it is level with: a number far from where the others stand is not
+        # an entry's.
+        xs = sorted(found[0]["x0"] for _i, found in numbered)
+        median_x = xs[len(xs) // 2]
+        stray_ids = {
+            id(w)
+            for row in rows
+            for w in row
+            if re.fullmatch(r"\d{1,4}", w["text"].strip())
+            and abs(w["x0"] - median_x) > 25
+            and (w["x1"] < 0.12 * width or w["x0"] > 0.88 * width)
+        }
+        if stray_ids:
+            rows = [[w for w in row if id(w) not in stray_ids] for row in rows]
+            rows = [row for row in rows if row]
+            numbered = [(i, lone_number(row)) for i, row in enumerate(rows)]
+            numbered = [(i, found) for i, found in numbered if found]
+    if len(numbered) < 8 or len(numbered) < 0.5 * len(rows) - 2:
+        return None
+    sides = [found[1] for _i, found in numbered]
+    side = max(set(sides), key=sides.count)
+    if sides.count(side) < 0.8 * len(sides):
+        return None
+    numbers = [int(found[0]["text"].strip()) for _i, found in numbered if found[1] == side]
+    if sum(1 for a, b in zip(numbers, numbers[1:]) if b < a) > 1:
+        return None
+
+    # The section column: the right-hand ends of the entries fall in two
+    # groups when a column of names stands beside them.
+    number_ids = {id(found[0]) for _i, found in numbered if found[1] == side}
+    ends = sorted(
+        max(w["x1"] for w in row if id(w) not in number_ids)
+        for _i, row in enumerate(rows)
+        if any(id(w) not in number_ids for w in row)
+    )
+    boundary = None
+    if len(ends) >= 4:
+        gap, at = max((b - a, i) for i, (a, b) in enumerate(zip(ends, ends[1:])))
+        if gap >= 30 and at + 1 >= 2 and len(ends) - at - 1 >= 2 and side == "left":
+            # Names stand to the right of every entry (a right-to-left page).
+            boundary = ends[at] + 1
+
+    pending: list[str] = []
+    title: list[str] = []
+    items: list[tuple[str, list[str], str]] = []
+    first_numbered = numbered[0][0]
+    for i, row in enumerate(rows):
+        found = lone_number(row)
+        number = found[0]["text"].strip() if found and found[1] == side else None
+        rest = [w for w in row if not (found and number and w is found[0])]
+        label_words = [w for w in rest if boundary is not None and w["x0"] >= boundary]
+        entry_words = [w for w in rest if w not in label_words]
+        label = " ".join(w["text"] for w in label_words).strip()
+        entry = " ".join(w["text"] for w in entry_words).strip()
+        if i < first_numbered:
+            if entry or label:
+                title.append(" ".join(w["text"] for w in rest))
+            continue
+        if number is None:
+            if entry:
+                pending.append(entry)
+            continue
+        if not entry and not label:
+            continue  # a printed page number standing on its own
+        items.append((label, pending + ([entry] if entry else []), number))
+        pending = []
+    if not items:
+        return None
+
+    # One reading for the whole page: the short names have no vote of their own.
+    texts = list(title)
+    for label, entry_lines, _number in items:
+        texts.append(label)
+        texts.extend(entry_lines)
+    fixed = _fix_hebrew_extraction("\n".join(texts), tidy=True).split("\n")
+    cursor = len(title)
+    lines = [t.strip() for t in fixed[:cursor]]
+    if lines:
+        lines.append("")
+    label_now = ""
+    for label, entry_lines, number in items:
+        label_text = fixed[cursor].strip()
+        cursor += 1
+        entry_text = " ".join(t.strip() for t in fixed[cursor : cursor + len(entry_lines)])
+        cursor += len(entry_lines)
+        entry_text = re.sub(r" {2,}", " ", entry_text)
+        if label_text and label_text != label_now:
+            lines.append(f"- **{label_text}**")
+            label_now = label_text
+        indent = "  " if label_now else ""
+        lines.append(f"{indent}- {entry_text} \u2014 {number}")
+    return "\n".join(lines)
+
+
 def _extract_page_with_line_tables(page: Any) -> str | None:
     """
     Extracts a page's content preferring pdfplumber's own line/rect-based
@@ -1981,19 +3132,78 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
     found: list[tuple[Any, list[list[str | None]]]] = []
     newline_counts: list[int] = []
     for table in tables:
+        # A table inside another one is not a table of its own: a highlighted
+        # run of text is drawn as a filled rectangle, and the detector reads
+        # each as a small table of two or three cells. On a Hebrew curriculum
+        # annex (a three-column table, every cell partly highlighted) there
+        # were five of these inside each real table. They also drowned out
+        # the real table's own cells in the density count below.
+        if any(
+            other is not table
+            and other.bbox[0] <= table.bbox[0] + 2
+            and other.bbox[1] <= table.bbox[1] + 2
+            and other.bbox[2] >= table.bbox[2] - 2
+            and other.bbox[3] >= table.bbox[3] - 2
+            and (other.bbox != table.bbox or id(other) < id(table))
+            for other in tables
+        ):
+            continue
         try:
             data = table.extract()
         except Exception:
             continue
-        if len(data) >= 2 and len(data[0]) >= 2:
+        # One row is normally a stray rect, except when it is the tail of a
+        # row that a page break cut: a ruled table running down most of the
+        # page with several columns (the curriculum annex's last page of
+        # the algebra table is exactly this, 3 columns x 1 row, 692pt tall).
+        page_height = page.bbox[3] - page.bbox[1]
+        tail_of_split_row = (
+            len(data) == 1
+            and len(data[0]) >= 3
+            and table.bbox[3] - table.bbox[1] >= 0.5 * page_height
+        )
+        if (len(data) >= 2 or tail_of_split_row) and len(data[0]) >= 2:
             found.append((table, data))
             newline_counts += [
                 cell.count("\n") for row in data for cell in row if cell
             ]
     if newline_counts:
         avg_newlines = sum(newline_counts) / len(newline_counts)
+        # The plain-text column path is only a better home for such a table
+        # when the page really is running text in columns. Otherwise the
+        # page falls through to the word-position heuristic, which cannot
+        # read a ruled table whose cells hold several lines each: it split
+        # a three-column table into ten sparse columns, each header word
+        # reversed and the cells' lines interleaved.
         if avg_newlines > 1.0 or max(newline_counts) > 5:
-            found = []
+            # Dense cells: the plain-text path reads these better, unless
+            # the page has nothing to offer in its place. A page that is
+            # not running text in columns falls through to the
+            # word-position heuristic, which cannot read a ruled table
+            # whose cells hold several lines each: it split a three-column
+            # table into ten sparse columns, each header word reversed and
+            # the cells' lines interleaved. So on such a page a dense table
+            # is kept when it is plainly a real one: inside the page and
+            # mostly filled. The tables that must still go are the layout
+            # grids of a design tool, which run past the page's edge and are
+            # nearly all empty (measured: an InDesign booklet at 1.04 x 1.05
+            # of the page and 90% empty cells, a policy document at 1.37
+            # times the page's height and 67% empty; against 0.70 x 0.75
+            # and 24% empty for the curriculum annex this was found on).
+            if _has_flowing_text_columns(page):
+                found = []
+            else:
+                page_left, page_top, page_right, page_bottom = page.bbox
+                found = [
+                    (table, data)
+                    for table, data in found
+                    if table.bbox[0] >= page_left - 2
+                    and table.bbox[1] >= page_top - 2
+                    and table.bbox[2] <= page_right + 2
+                    and table.bbox[3] <= page_bottom + 2
+                    and sum(1 for row in data for cell in row if not cell)
+                    < _DENSE_TABLE_MAX_EMPTY_FRACTION * sum(len(row) for row in data)
+                ]
 
     # (top, bottom, the box's text) for each table, in page order.
     boxes: list[tuple[float, float, str]] = []
@@ -2015,7 +3225,10 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
                 continue
             if not grid_tables:
                 continue
-            text = _markdown_table_from_cells(grid_tables[0].extract())
+            # A shaded band between two rules is a row with nothing in it.
+            text = _markdown_table_from_cells(
+                [row for row in grid_tables[0].extract() if any(row)]
+            )
         boxes.append((rows[0], rows[-1], text))
     grid_spans = [(top, bottom) for top, bottom, _ in boxes]
     for table, data in found:
@@ -2052,6 +3265,10 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
     return "\n\n".join(segments) or None
 
 
+# In points: about an em of body text.
+_MAX_JUSTIFIED_WORD_GAP = 10
+
+
 def _extract_form_content_from_words(page: Any) -> str | None:
     """
     Extract form-style content from a PDF page by analyzing word positions.
@@ -2064,7 +3281,9 @@ def _extract_form_content_from_words(page: Any) -> str | None:
     Returns None if the page doesn't appear to be a form-style document,
     indicating that pdfminer should be used instead for better text spacing.
     """
-    words = page.extract_words(keep_blank_chars=True, x_tolerance=3, y_tolerance=3)
+    words = page.extract_words(
+        keep_blank_chars=True, x_tolerance=3, y_tolerance=3
+    )
     if not words:
         return None
 
@@ -2106,7 +3325,17 @@ def _extract_form_content_from_words(page: Any) -> str | None:
                 x_groups.append(x)
 
         # Determine row type
-        is_paragraph = line_width > page_width * 0.55 and len(combined_text) > 60
+        # A narrow page holds fewer than 60 characters to the line, and
+        # justification stretches its word gaps until the words look like
+        # columns. Columns of a table stand further apart than that.
+        inked = [w for w in row_words if w["text"].strip()]
+        word_spaced = all(
+            b["x0"] - a["x1"] <= _MAX_JUSTIFIED_WORD_GAP
+            for a, b in zip(inked, inked[1:])
+        )
+        is_paragraph = line_width > page_width * 0.55 and (
+            len(combined_text) > 60 or (word_spaced and len(combined_text) > 35)
+        )
 
         # Check for MasterFormat-style partial numbering (e.g., ".1", ".2")
         # These should be treated as list items, not table rows
@@ -2137,6 +3366,15 @@ def _extract_form_content_from_words(page: Any) -> str | None:
             all_table_x_positions.extend(info["x_groups"])
 
     if not all_table_x_positions:
+        return None
+
+    # A table has at least two rows. One line of display lettering (a title
+    # with spaced-out words) has several x positions and nothing under it.
+    if sum(
+        1
+        for info in row_info
+        if info["num_columns"] >= 3 and not info["is_paragraph"] and info["text"].strip()
+    ) < 2:
         return None
 
     # Compute adaptive column clustering tolerance based on gap analysis
@@ -2343,7 +3581,9 @@ def _extract_tables_from_words(page: Any) -> list[list[list[str]]]:
     This function is designed for structured tabular data (like invoices),
     not for multi-column text layouts in scientific documents.
     """
-    words = page.extract_words(keep_blank_chars=True, x_tolerance=3, y_tolerance=3)
+    words = page.extract_words(
+        keep_blank_chars=True, x_tolerance=3, y_tolerance=3
+    )
     if not words:
         return []
 
@@ -2452,6 +3692,439 @@ def _non_blank_line_count(text: str) -> int:
     return sum(1 for line in text.split("\n") if line.strip())
 
 
+_STRETCHED_SPACE_RE = re.compile(r"(?<=\S)  +(?=\S)")
+
+
+def _stretched_space_count(text: str) -> int:
+    """
+    Runs of two or more spaces inside a line. pdfminer writes the extra width
+    of a justified line as extra spaces (`בעבר  הילדים  שיחקו`), and once a
+    text has them on most lines it has not read the page the way the per-page
+    pass has.
+    """
+    return len(_STRETCHED_SPACE_RE.findall(text))
+
+
+_RUNNING_HEADER_WORD_RE = re.compile(r"[^\W\d_]{2,}")
+
+
+def _repeated_margin_labels(labels_by_page: dict[int, list[str]]) -> set[str]:
+    """
+    The side labels that stand on a third of the pages (and at least three):
+    the document's name set sideways in the margin. Like a running header,
+    repeated text that no one reads twice; unlike one it is not at the edge of
+    the page text, so `_drop_running_headers` never saw it.
+    """
+    # A short document keeps its label: on a three-page exam specification the
+    # year in the margin is information, not furniture.
+    if len(labels_by_page) < 8:
+        return set()
+    pages_with: dict[str, int] = {}
+    for labels in labels_by_page.values():
+        for label in {label.strip() for label in labels if label.strip()}:
+            pages_with[label] = pages_with.get(label, 0) + 1
+    need = max(4, len(labels_by_page) // 3)
+    return {label for label, pages in pages_with.items() if pages >= need}
+
+
+def _drop_label_lines(chunk: str, repeated: set[str], own_labels: list[str]) -> str:
+    """
+    The page text without the lines that are a repeated side label: where the
+    label stood in this page's margin, or at the edge of the page text (a
+    turned page, whose label is no longer sideways). The same words in the
+    middle of a page, or on the title page, are text.
+    """
+    lines = chunk.split("\n")
+    filled = [i for i, line in enumerate(lines) if line.strip()]
+    # A sparse page (a title page) has every line at its edge.
+    edge = set(filled[:2] + filled[-2:]) if len(filled) >= 8 else set()
+    own = {label.strip() for label in own_labels}
+    kept = [
+        line
+        for i, line in enumerate(lines)
+        if line.strip() not in repeated or (line.strip() not in own and i not in edge)
+    ]
+    return "\n".join(kept).strip("\n")
+
+
+def _drop_page_numbers(pages: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """
+    The pages without their printed page number: a line of digits alone, which
+    is the page's sequence number plus a constant (a chapter lifted out of a
+    book starts at 151). The constant is the one most pages agree on, and only
+    that number is removed from a page, so a figure standing alone in the
+    text is kept. Needs at least four pages agreeing: with fewer there is no
+    telling a page number from a number.
+    """
+    offsets: dict[int, int] = {}
+    for n, chunk in pages:
+        for line in chunk.split("\n"):
+            text = line.strip()
+            if text.isdigit() and len(text) <= 4:
+                offset = int(text) - n
+                offsets[offset] = offsets.get(offset, 0) + 1
+    if not offsets:
+        return pages
+    offset, votes = max(offsets.items(), key=lambda item: item[1])
+    if votes < 4 or votes < 0.3 * len(pages):
+        return pages
+    result = []
+    for n, chunk in pages:
+        wanted = str(n + offset)
+        lines = chunk.split("\n")
+        for i, line in enumerate(lines):
+            if line.strip() == wanted:
+                del lines[i]
+                break
+        result.append((n, "\n".join(lines).strip("\n")))
+    return result
+
+
+def _running_header_key(line: str) -> tuple[str, ...] | None:
+    """
+    The words of a line that could be a running header, in a fixed order, or
+    None for a line too short to tell from text. The page number comes out
+    of the key, and so does the order: the same header came out with its
+    number first on one page and last on the next, and with the section name
+    on either side of the rest.
+    """
+    if line.lstrip().startswith("|"):  # a table row; elsewhere "|" separates
+        return None
+    words = _RUNNING_HEADER_WORD_RE.findall(line)
+    if len(words) < 4 or sum(len(word) for word in words) < 15:
+        return None
+    return tuple(sorted(words))
+
+
+def _drop_running_headers(chunks: list[str]) -> list[str]:
+    """
+    The page texts without their running headers and footers, the line that
+    says who made the document and what it is called at the top of every
+    page, followed by the page number. It is repeated text that no one reads
+    twice, and in the output it cut each page's text off from the page after.
+
+    A line is one when it is at the edge of its page (one of the first or last
+    two lines), has the same words (`_running_header_key`) as the edge lines
+    of at least a third of the pages, and at least three. Edge only, because
+    the same long line in the middle of pages is content: an instruction
+    repeated on every worksheet.
+    """
+    if len(chunks) < 4:
+        return chunks
+    edge_keys: list[dict[int, tuple[str, ...]]] = []
+    pages_with_key: dict[tuple[str, ...], int] = {}
+    for chunk in chunks:
+        lines = chunk.split("\n")
+        filled = [i for i, line in enumerate(lines) if line.strip()]
+        keys = {}
+        for i in set(filled[:2] + filled[-2:]):
+            key = _running_header_key(lines[i])
+            if key is not None:
+                keys[i] = key
+        edge_keys.append(keys)
+        for key in set(keys.values()):
+            pages_with_key[key] = pages_with_key.get(key, 0) + 1
+    repeated = {
+        key for key, pages in pages_with_key.items() if pages >= max(3, len(chunks) // 3)
+    }
+    if not repeated:
+        return chunks
+    result = []
+    for chunk, keys in zip(chunks, edge_keys):
+        lines = chunk.split("\n")
+        kept = [line for i, line in enumerate(lines) if keys.get(i) not in repeated]
+        result.append("\n".join(kept).strip("\n"))
+    return result
+
+
+def _letters_key(line: str) -> str:
+    """
+    The letters of a line in sorted order. A header in a display font comes out
+    reversed and spaced differently from page to page; its letters stay.
+    """
+    return "".join(sorted(c for c in line if c.isalpha()))
+
+
+def _alternating_header_keys(tops: list[tuple[int, str]]) -> set[str]:
+    """
+    Which page-top lines are running headers of a book that prints its title on
+    one side of the spread and the chapter's title on the other.
+
+    `tops` holds `(page_number, _letters_key(first line))` for every page, in
+    page order. Returns the keys to remove from the top of their pages.
+    """
+    pages_of: dict[str, list[int]] = {}
+    for number, key in tops:
+        if key:
+            pages_of.setdefault(key, []).append(number)
+    headers = set()
+    for key, numbers in pages_of.items():
+        if len(numbers) < 4:
+            continue
+        # A header is missing from chapter openings and blank pages, so not
+        # every gap is 2; a heading that recurs in the text has few such gaps.
+        gaps = [b - a for a, b in zip(numbers, numbers[1:])]
+        if sum(gap == 2 for gap in gaps) >= 0.6 * len(gaps):
+            headers.add(key)
+    return headers
+
+
+def _drop_alternating_headers(pages: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """The pages without the headers `_alternating_header_keys` names."""
+    split = [(n, chunk.lstrip("\n").split("\n")) for n, chunk in pages]
+    headers = _alternating_header_keys(
+        [(n, _letters_key(lines[0])) for n, lines in split]
+    )
+    result = []
+    opened: set[str] = set()
+    for n, lines in split:
+        key = _letters_key(lines[0])
+        # The first one stays: a chapter's opening page carries the title that
+        # its running header repeats, and it is the only place it is a heading.
+        if key in headers and key in opened:
+            lines = lines[1:]
+        opened.add(key)
+        result.append((n, "\n".join(lines).strip("\n")))
+    return result
+
+
+def _page_heading_candidates(page: Any) -> tuple[list[tuple[str, float, bool, str | None]], dict[float, int]]:
+    """
+    The lines of a page that are set in one size and weight, as
+    `(letters, size, bold)`, and how many characters each size has. A line is
+    cut where the baseline moves by more than two points; a line whose
+    characters differ in size or weight (two columns side by side, a bold
+    label before its text) is left out, it cannot be a heading.
+
+    `letters` is the line's letters in sorted order, so that the line can be
+    found again in the text whatever order extraction gave its words.
+    """
+    chars = [
+        c
+        for c in page.chars
+        if c.get("upright", True) and c["text"][:1].isalnum()
+    ]
+    sizes: dict[float, int] = {}
+    for c in chars:
+        size = round(c["size"] * 2) / 2
+        sizes[size] = sizes.get(size, 0) + 1
+    chars.sort(key=lambda c: c["bottom"])
+    lines: list[list[dict]] = []
+    for c in chars:
+        if lines and c["bottom"] - lines[-1][-1]["bottom"] <= 2:
+            lines[-1].append(c)
+        else:
+            lines.append([c])
+    all_chars = [c for c in page.chars if c.get("upright", True)]
+    candidates = []
+    for line in lines:
+        line_sizes = {round(c["size"] * 2) / 2 for c in line}
+        bold_flags = {"bold" in c["fontname"].lower() for c in line}
+        if len(line_sizes) != 1 or len(bold_flags) != 1 or len(line) > 100:
+            continue
+        key = "".join(sorted(c["text"] for c in line))
+        candidates.append(
+            (key, line_sizes.pop(), bold_flags.pop(), _logical_hebrew_line(line, all_chars))
+        )
+    return candidates, sizes
+
+
+_PLAIN_HEBREW_LINE = re.compile("[\u05d0-\u05ea\u05b0-\u05c7 \\-'\"\u05f3\u05f4,.:?!()]+")
+
+
+def _logical_hebrew_line(line: list[dict], page_chars: list[dict]) -> str | None:
+    """
+    A heading line read the way the eye reads it, for a line of Hebrew only
+    (letters, spaces and plain punctuation): the characters right to left. Its
+    text came out of the page's line reading backwards when the other lines
+    around it voted the other way, as a heading above a table does
+    (`הרומה תמרב` for `ברמת המורה`). None for a line with digits or Latin
+    letters, whose runs would come out reversed by a plain right-to-left sort.
+    """
+    top = min(c["top"] for c in line) - 2
+    bottom = max(c["bottom"] for c in line) + 2
+    left = min(c["x0"] for c in line) - 1
+    right = max(c["x1"] for c in line) + 1
+    chars = [
+        c for c in page_chars
+        if top <= c["top"] and c["bottom"] <= bottom and left <= c["x0"] and c["x1"] <= right
+    ]
+    if not chars:
+        return None
+    chars.sort(key=lambda c: -c["x0"])
+    size = max(c["size"] for c in chars)
+    text = ""
+    previous = None
+    for c in chars:
+        if previous is not None and c["text"] != " " and not text.endswith(" "):
+            if previous["x0"] - c["x1"] > 0.25 * size:
+                text += " "
+        text += c["text"]
+        previous = c
+    text = text.strip()
+    if not text or not _PLAIN_HEBREW_LINE.fullmatch(text) or not _RTL_CHAR_PATTERN.search(text):
+        return None
+    return re.sub(r" {2,}", " ", text)
+
+
+def _page_paragraph_starts(page: Any) -> list[str]:
+    """
+    The lines of a page that begin a paragraph, as sorted letters (the key of
+    `_page_heading_candidates`). Lines of one paragraph sit at the page's usual
+    line gap; a paragraph is set apart by a clearly larger one. "Usual" is
+    measured on the page itself (the median gap), so a loosely or tightly set
+    document needs no setting, and a page where every line is set apart
+    (a list, a poem) shows no paragraph at all.
+    """
+    chars = [
+        c
+        for c in page.chars
+        if c.get("upright", True) and c["text"][:1].isalnum()
+    ]
+    chars.sort(key=lambda c: c["bottom"])
+    lines: list[list[dict]] = []
+    for c in chars:
+        if lines and c["bottom"] - lines[-1][-1]["bottom"] <= 2:
+            lines[-1].append(c)
+        else:
+            lines.append([c])
+    if len(lines) < 6:
+        return []
+    spans = [(min(c["top"] for c in l), max(c["bottom"] for c in l)) for l in lines]
+    gaps = [max(spans[i][0] - spans[i - 1][1], 0.0) for i in range(1, len(lines))]
+    usual = sorted(gaps)[len(gaps) // 2]
+    starts = []
+    for index, gap in enumerate(gaps, start=1):
+        if gap >= max(usual * 2, usual + 4) and len(lines[index]) <= 100:
+            starts.append("".join(sorted(c["text"] for c in lines[index])))
+    return starts
+
+
+def _mark_paragraphs(chunk: str, starts: list[str]) -> str:
+    """The page text with an empty line before each line in `starts`."""
+    if not starts:
+        return chunk
+    wanted: dict[str, int] = {}
+    for key in starts:
+        wanted[key] = wanted.get(key, 0) + 1
+    out: list[str] = []
+    for line in chunk.split("\n"):
+        text = line.strip()
+        key = "".join(sorted(ch for ch in text if ch.isalnum()))
+        if text and wanted.get(key) and out and out[-1].strip():
+            wanted[key] -= 1
+            out.append("")
+        out.append(line)
+    return "\n".join(out)
+
+
+def _mark_headings(
+    chunk: str,
+    candidates: list[tuple[str, float, bool, str | None]],
+    body_size: float,
+    heading_sizes: list[float],
+) -> str:
+    """
+    The page text with `#` in front of each line that is a heading. A line is
+    one when it is set clearly larger than the text of the document (the
+    level follows its size, the largest `#`, at most `###`), or when it is a
+    short line, all bold, in the size of the text: `במליאה`, `בקבוצות`, `מהלך
+    המשחק:` (`####`). The line is found in the text by its letters
+    (`_page_heading_candidates`); a line the extraction rewrote does not
+    match, and then stays as it was.
+    """
+    wanted: dict[str, list[str]] = {}
+    logical_of: dict[str, str] = {}
+    for key, size, bold, logical in candidates:
+        # One letter is a drop cap or a label, not a heading.
+        if len(key) < 2:
+            continue
+        if size >= body_size * 1.2:
+            level = min(heading_sizes.index(round(size)) + 1, 3) if round(size) in heading_sizes else 3
+            wanted.setdefault(key, []).append("#" * level)
+        elif bold and size >= body_size * 0.95 and 2 <= len(key) <= 40:
+            wanted.setdefault(key, []).append("####")
+        else:
+            continue
+        if logical:
+            logical_of[key] = logical
+    if not wanted:
+        return chunk
+    lines = chunk.split("\n")
+    for i, line in enumerate(lines):
+        text = line.strip()
+        if not text or text.startswith(("|", "#", "- ", "*")) or text[0].isdigit() and text[1:2] in ".)":
+            continue
+        key = "".join(sorted(ch for ch in text if ch.isalnum()))
+        marks = wanted.get(key)
+        if marks:
+            # A bold word that ends a sentence, or a contents entry, is not a
+            # heading of its own.
+            if marks[0] == "####" and (
+                text.endswith(".")
+                or "…" in text
+                or text.startswith(("•", "–", "-"))
+                or len(text.split()) > 9
+            ):
+                continue
+            # The line read backwards: the page's reading of it was
+            # decided by the lines around it, not by its own letters.
+            logical = logical_of.get(key)
+            if logical and text != logical:
+                letters = "".join(ch for ch in text if ch.isalnum())
+                if letters == "".join(ch for ch in logical if ch.isalnum())[::-1]:
+                    text = logical
+            lines[i] = marks.pop(0) + " " + text
+    return "\n".join(_tidy_headings(lines))
+
+
+def _tidy_headings(lines: list[str]) -> list[str]:
+    """
+    The page's lines with its headings made sense of:
+
+    - A page of mostly headings (half the lines, eight or more) is a diagram
+      or a slide, its labels set large; none of them is a heading.
+    - A title set over two lines (`# ליווי אישי` / `# בתהליך צמיחה`) is one
+      heading; only the two largest levels, and only short ones.
+    """
+    marked = [i for i, line in enumerate(lines) if re.match(r"#{1,4} ", line)]
+    filled = sum(1 for line in lines if line.strip())
+    if len(marked) >= 8 and len(marked) >= 0.5 * filled:
+        return [re.sub(r"^#{1,4} ", "", line) for line in lines]
+    merged: list[str] = []
+    for line in lines:
+        match = re.match(r"(#{1,2}) (.+)", line)
+        if merged and match:
+            before = re.match(r"(#{1,2}) (.+)", merged[-1])
+            if (
+                before
+                and before.group(1) == match.group(1)
+                and len(before.group(2).split()) + len(match.group(2).split()) <= 8
+            ):
+                merged[-1] = f"{before.group(1)} {before.group(2)} {match.group(2)}"
+                continue
+        merged.append(line)
+    return merged
+
+
+def _join_letter_spaced_words(text: str) -> str:
+    """
+    A heading set with a space between its letters, `מ ב ו א`, as the word:
+    every letter reads as a word of its own. Only a line made of nothing else,
+    and not the letters in alphabet order, which is a list (`א ב ג ד`).
+    """
+    def join(match: "re.Match[str]") -> str:
+        prefix, line = re.fullmatch(r"((?:#+ )?)(.*)", match.group(0)).groups()  # type: ignore[union-attr]
+        letters = line.split()
+        if all(a < b for a, b in zip(letters, letters[1:])):
+            return match.group(0)
+        return prefix + line.replace(" ", "")
+
+    return re.sub(
+        r"(?m)^(?:#+ )?[ \t]*[א-ת](?: [א-ת]){2,}[ \t]*$", join, text
+    )
+
+
 class PdfConverter(DocumentConverter):
     """
     Converts PDFs to Markdown.
@@ -2506,6 +4179,8 @@ class PdfConverter(DocumentConverter):
             # after each page to free pdfplumber's cached objects and
             # keep memory usage constant regardless of page count.
             markdown_chunks: list[str] = []
+            chunk_pages: list[int] = []
+            last_page_markdown.clear()
             _document_bracket_votes[:] = [0, 0]
             _document_letter_counts[:] = [0, 0]
             _pending_tables.clear()
@@ -2519,26 +4194,54 @@ class PdfConverter(DocumentConverter):
             # has form-style content (the whole-document pdfminer
             # fallback is used instead) -- these notes must survive that.
             image_page_counts: dict[int, int] = {}
+            # Per page, the lines that could be headings, and across the
+            # document how many characters each font size has: the size of
+            # the text is only known once every page has been read.
+            heading_candidates: dict[int, list[tuple[str, float, bool, str | None]]] = {}
+            document_sizes: dict[float, int] = {}
+            paragraph_starts: dict[int, list[str]] = {}
             # 1-based page numbers whose layout-aware extraction path
             # raised and fell back to a plain per-page re-extraction --
             # surfaced as a validation warning by convert_driver.py so a
             # silently-degraded page doesn't look identical to a clean
             # conversion.
             degraded_page_numbers: list[int] = []
+            labels_by_page: dict[int, list[str]] = {}
 
             with pdfplumber.open(pdf_bytes) as pdf:
                 for page_idx, raw_page in enumerate(pdf.pages):
+                    raw_page = _stand_page_upright(pdf, raw_page)
                     page = raw_page
+                    margin_labels: list[str] = []
                     try:
+                        footnote_blocks = _lift_footnotes(raw_page)
+                        note_blocks = _lift_tilted_notes(raw_page)
+                        note_blocks += _lift_shaded_boxes(raw_page)
+                        note_blocks += footnote_blocks
+                        margin_labels = _lift_margin_labels(raw_page)
+                        labels_by_page[page_idx + 1] = list(margin_labels)
+                        margin_labels = margin_labels + note_blocks
                         _mark_list_tabs(raw_page)
+                        _split_letter_mark_chars(raw_page)
                         _snap_marks_to_letters(raw_page)
+                        _align_mixed_size_baselines(raw_page)
                         page = _drop_overlapped_spaces(raw_page)
+                        try:
+                            candidates, page_sizes = _page_heading_candidates(page)
+                            heading_candidates[page_idx + 1] = candidates
+                            paragraph_starts[page_idx + 1] = _page_paragraph_starts(page)
+                            for size, count in page_sizes.items():
+                                document_sizes[size] = document_sizes.get(size, 0) + count
+                        except Exception:
+                            pass  # no headings for this page, nothing else lost
                         _page_letter_counts[:] = _letter_counts(
                             "".join(c["text"] for c in page.chars)
                         )
                         _document_letter_counts[0] += _page_letter_counts[0]
                         _document_letter_counts[1] += _page_letter_counts[1]
-                        page_content = _extract_page_with_line_tables(page)
+                        page_content = _extract_contents_page(page)
+                        if page_content is None:
+                            page_content = _extract_page_with_line_tables(page)
                         if page_content is None:
                             if _has_flowing_text_columns(page):
                                 column_page_count += 1
@@ -2577,7 +4280,9 @@ class PdfConverter(DocumentConverter):
                         # damage to the one page that triggered it.
                         degraded_page_numbers.append(page_idx + 1)
                         try:
-                            text = page.extract_text()
+                            text = page.extract_text(
+                                x_tolerance=_word_gap_tolerance(page)
+                            )
                             if text and text.strip():
                                 fixed_text = _fix_hebrew_page_text(
                                     _strip_pua(text.strip())
@@ -2586,6 +4291,17 @@ class PdfConverter(DocumentConverter):
                         except Exception:
                             pass  # this page's text is lost, but the rest of the document isn't
 
+                    # Part of the page's own text, not a chunk of its own: the
+                    # chunks are counted as pages, and three extra ones made a
+                    # three-page document's footer a running header.
+                    if margin_labels:
+                        own = markdown_chunks[len(chunk_pages):]
+                        del markdown_chunks[len(chunk_pages):]
+                        markdown_chunks.append("\n\n".join(own + margin_labels))
+                    # Whatever this page added to the chunks belongs to it.
+                    chunk_pages.extend(
+                        [page_idx + 1] * (len(markdown_chunks) - len(chunk_pages))
+                    )
                     raw_page.close()  # Free cached page data immediately
 
             # If no pages had form-style content, use pdfminer for
@@ -2603,13 +4319,61 @@ class PdfConverter(DocumentConverter):
             # - pdfminer splits pointed words. It reads a gap after each
             #   zero-width vowel point as a space (`נִ פְ עַל`), which the
             #   per-page text no longer does (`_snap_marks_to_letters`).
-            markdown_chunks = [
-                chunk
-                for chunk in map(_resolve_deferred_tables, markdown_chunks)
+            resolved_pages = [
+                (page_number, _resolve_deferred_tables(chunk))
+                for page_number, chunk in zip(chunk_pages, markdown_chunks)
+            ]
+            resolved_pages = [(n, chunk) for n, chunk in resolved_pages if chunk.strip()]
+            repeated_labels = _repeated_margin_labels(labels_by_page)
+            if repeated_labels:
+                resolved_pages = [
+                    (n, _drop_label_lines(chunk, repeated_labels, labels_by_page.get(n, [])))
+                    for n, chunk in resolved_pages
+                ]
+            resolved_pages = _drop_page_numbers(resolved_pages)
+            resolved_pages = [(n, chunk) for n, chunk in resolved_pages if chunk.strip()]
+            resolved_pages = [
+                (n, chunk)
+                for (n, _chunk), chunk in zip(
+                    resolved_pages,
+                    _drop_running_headers([chunk for _n, chunk in resolved_pages]),
+                )
                 if chunk.strip()
             ]
+            resolved_pages = _drop_alternating_headers(resolved_pages)
+            resolved_pages = [(n, chunk) for n, chunk in resolved_pages if chunk.strip()]
+            resolved_pages = [
+                (n, _mark_paragraphs(chunk, paragraph_starts.get(n, [])))
+                for n, chunk in resolved_pages
+            ]
+            if document_sizes:
+                body_size = max(document_sizes, key=lambda size: document_sizes[size])
+                heading_sizes = sorted(
+                    {
+                        round(size)
+                        for found in heading_candidates.values()
+                        for _key, size, _bold, _logical in found
+                        if size >= body_size * 1.2
+                    },
+                    reverse=True,
+                )
+                resolved_pages = [
+                    (
+                        n,
+                        _mark_headings(
+                            chunk, heading_candidates.get(n, []), body_size, heading_sizes
+                        ),
+                    )
+                    for n, chunk in resolved_pages
+                ]
+            markdown_chunks = [chunk for _n, chunk in resolved_pages]
+            last_page_markdown[:] = resolved_pages
             page_markdown = "\n\n".join(markdown_chunks).strip()
-            if form_page_count == 0 and column_page_count == 0:
+            if (
+                form_page_count == 0
+                and column_page_count == 0
+                and not os.environ.get("MARKITDOWN_PDF_FORCE_PAGES")
+            ):
                 pdf_bytes.seek(0)
                 markdown = _fix_hebrew_page_text(
                     _strip_pua(pdfminer.high_level.extract_text(pdf_bytes))
@@ -2618,13 +4382,18 @@ class PdfConverter(DocumentConverter):
                     page_markdown
                 ) or _split_pointed_word_count(markdown) > _split_pointed_word_count(
                     page_markdown
-                ):
+                ) or _stretched_space_count(markdown) > 2 * _stretched_space_count(
+                    page_markdown
+                ) + 5:
                     markdown = page_markdown
             else:
                 markdown = page_markdown
+            if markdown is not page_markdown:
+                last_page_markdown.clear()
 
         except Exception:
             # Fallback if pdfplumber fails
+            last_page_markdown.clear()
             pdf_bytes.seek(0)
             markdown = _fix_hebrew_page_text(
                 _strip_pua(pdfminer.high_level.extract_text(pdf_bytes))
@@ -2632,13 +4401,15 @@ class PdfConverter(DocumentConverter):
 
         # Fallback if still empty
         if not markdown:
+            last_page_markdown.clear()
             pdf_bytes.seek(0)
             markdown = _fix_hebrew_page_text(
                 _strip_pua(pdfminer.high_level.extract_text(pdf_bytes))
             )
 
         # Post-process to merge MasterFormat-style partial numbering with following text
-        markdown = _merge_partial_numbering_lines(markdown)
+        markdown = _merge_partial_numbering_lines(_join_letter_spaced_words(markdown))
+        markdown = _swap_reversed_brackets(markdown)
 
         # Images (diagrams, illustrations, or numerals/content drawn as
         # graphics rather than text) are invisible to every text-extraction

@@ -5,6 +5,7 @@ import SwiftUI
 /// decorative circles in the background on the right.
 struct EmptyStateView: View {
     let onChooseFile: () -> Void
+    let onImportWebsite: () -> Void
     @State private var showsFormatsPopover = false
 
     var body: some View {
@@ -27,7 +28,7 @@ struct EmptyStateView: View {
                 .lineSpacing(0)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Drop a file anywhere in this window. PDFs, Word, PowerPoint, Excel, Outlook messages, HTML, CSV, EPUB, notebooks and ZIP archives all convert on your machine — nothing is uploaded.")
+            Text("Drop a file or a whole folder anywhere in this window. PDFs, Word, PowerPoint, Excel, Outlook messages, HTML, CSV, EPUB, notebooks and ZIP archives all convert on your machine — nothing is uploaded.")
                 .font(.system(size: 17))
                 .foregroundStyle(DS.Color.neutral700)
                 .frame(maxWidth: 460, alignment: .leading)
@@ -37,9 +38,17 @@ struct EmptyStateView: View {
                 Button {
                     onChooseFile()
                 } label: {
-                    Label("Choose a file", systemImage: "arrow.up.doc")
+                    Label("Choose files or a folder", systemImage: "arrow.up.doc")
                 }
                 .buttonStyle(PrimaryPillButtonStyle())
+
+                Button {
+                    onImportWebsite()
+                } label: {
+                    Image(systemName: "globe")
+                }
+                .buttonStyle(CircularIconButtonStyle(diameter: 40))
+                .help("Import a website")
 
                 Button {
                     showsFormatsPopover = true

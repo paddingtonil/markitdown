@@ -26,6 +26,19 @@ def _in_table_cell(kwargs: dict) -> bool:
     return ("td" in parent_tags or "th" in parent_tags) and "_noformat" not in parent_tags
 
 
+def _keeping_blank(convert):
+    """Wrap an inline converter so that formatted whitespace stays whitespace.
+    markdownify drops an element with nothing but spaces in it, and Word often
+    gives the space between two words a formatting of its own."""
+
+    def implementation(self, el, text, *args, **kwargs):
+        if not text.strip():
+            return text
+        return convert(self, el, text, *args, **kwargs)
+
+    return implementation
+
+
 class _CustomMarkdownify(markdownify.MarkdownConverter):
     """
     A custom version of markdownify's MarkdownConverter. Changes include:
@@ -65,6 +78,9 @@ class _CustomMarkdownify(markdownify.MarkdownConverter):
         **kwargs,
     ):
         """Same as usual converter, but removes JavaScript links and escapes URIs."""
+        if not text.strip():
+            return text
+
         prefix, suffix, text = markdownify.chomp(text)  # type: ignore
         if not text:
             return ""
@@ -201,6 +217,12 @@ class _CustomMarkdownify(markdownify.MarkdownConverter):
     def convert_strike(self, el: Any, text: str, *args, **kwargs) -> str:
         """Obsolete <strike> is still in the wild; treat it like <s>/<del>."""
         return self.convert_s(el, text, *args, **kwargs)  # type: ignore
+
+    convert_b = convert_strong = _keeping_blank(markdownify.MarkdownConverter.convert_b)
+    convert_em = convert_i = _keeping_blank(markdownify.MarkdownConverter.convert_em)
+    convert_s = convert_del = _keeping_blank(markdownify.MarkdownConverter.convert_del)
+    convert_sub = _keeping_blank(markdownify.MarkdownConverter.convert_sub)
+    convert_sup = _keeping_blank(markdownify.MarkdownConverter.convert_sup)
 
     def convert_soup(self, soup: Any) -> str:
         return super().convert_soup(soup)  # type: ignore

@@ -10,6 +10,8 @@ enum QueuePersistence {
         let path: String
         let markdown: String
         let warnings: [String]
+        /// Absent in snapshots saved by earlier versions.
+        var completeness: String?
     }
 
     private static let bundleID = Bundle.main.bundleIdentifier ?? "com.local.markitdown"
@@ -30,7 +32,7 @@ enum QueuePersistence {
     static func save(_ files: [DroppedFile]) {
         let persisted = files.compactMap { file -> PersistedFile? in
             guard case .done(let markdown, let warnings) = file.status else { return nil }
-            return PersistedFile(path: file.url.path, markdown: markdown, warnings: warnings)
+            return PersistedFile(path: file.url.path, markdown: markdown, warnings: warnings, completeness: file.completeness)
         }
 
         do {
@@ -55,7 +57,9 @@ enum QueuePersistence {
         return persisted.compactMap { entry in
             guard FileManager.default.fileExists(atPath: entry.path) else { return nil }
             let url = URL(fileURLWithPath: entry.path)
-            return DroppedFile(url: url, status: .done(markdown: entry.markdown, warnings: entry.warnings))
+            var file = DroppedFile(url: url, status: .done(markdown: entry.markdown, warnings: entry.warnings))
+            file.completeness = entry.completeness
+            return file
         }
     }
 

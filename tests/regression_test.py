@@ -129,6 +129,9 @@ class Check:
     # standing in for a Hebrew letter inside a word, which the Hebrew
     # orthography counter can't see because it only looks at Hebrew letters.
     must_not_match: list[str] = field(default_factory=list)
+    # Regular expressions that must match somewhere: for what has to stand
+    # together, such as a cell on the same table row as its label.
+    must_match: list[str] = field(default_factory=list)
     # Substrings no driver warning may contain. For failures the converter
     # recovers from on its own (e.g. a page that fell back to plain
     # extraction) the Markdown still looks plausible, so the only reliable
@@ -163,6 +166,73 @@ SPLIT_POINTED_WORD = (
 )
 
 CHECKS: list[Check] = [
+    Check(
+        # A Word export whose text table gives digits the wrong value (35% read
+        # as 33%, 2016 as 6112), with a sideways year label in the margin and
+        # footers that stayed mirrored because acronyms scored as misspelt.
+        name="Exam specification (3pp) -- wrong digit table, margin label",
+        fixture="meitzav_spec_wrong_digits.pdf",
+        must_contain=["35%", "30%", "10%", "20%", "5%", "(2016)", 'תשע"ו 2016'],
+        must_not_match=[r"1026|6112|61%|33%", 'ה"מאר', r"(?m)^ע$", r"(?m)^(?:\| +)+\|$"],
+        # Both topic tables, each weight on the row of its topic.
+        must_match=[
+            r"(?m)^\| נושא ראשי +\| נושאי משנה +\| משקל יחסי +\|$",
+            r"(?m)^\| גאומטריה.*\| כ-20% +\|$",
+            r"(?m)^\| מדידות של משקל.*\| כ-5% +\|$",
+            # The points of a cell stay apart.
+            r"\| • שימוש ביחידות מידה[^|]*<br>• מעבר בין יחידות מידה[^|]*<br>• קריאת שעון",
+        ],
+        must_not_warn=["missing"],
+    ),
+    Check(
+        # A 71-page ministry guide set in InDesign: a contents page in three
+        # columns, a side label and a page number on every page, callout boxes
+        # (shaded and tilted sticky notes) between the paragraphs, headings
+        # above tables, twelve pages of tables turned on their side, and a
+        # Latin bibliography whose brackets are mirrored in the file.
+        name="Ministry guide (71pp) -- turned tables, callout notes, contents page, side labels",
+        fixture="keilim_shluvim_rotated_tables_sidebars.pdf",
+        must_contain=[
+            # Contents: section names above their entries, page number last.
+            "- **מבוא**\n  - דבר מנהלת האגף \u2014 153",
+            "  - עקרון שני - כינון יחסים של דיאלוג המאפשרים צמיחה של מורים ושל תלמידים \u2014 162",
+            # A tilted sticky note and a shaded box, each its own quote.
+            "> **חקר מוקיר**",
+            "> **אין הזדמנות שנייה לפגישה ראשונה**",
+            "> **מחנכים מציעים לשים",
+            # A table set on its side, read from the text layer.
+            "מי אני? מתמקדת באזורי החוזק",
+            "ברמת המורה",
+            "(2000)",
+            # Footnotes at the foot of a page: numbered, apart from the text.
+            "[^1]: רוג'רס (1951)",
+            "[^3]: הורד מאתר פסג\"ה בת-ים.",
+            "[^5]: הרחבה לעניין זה",
+        ],
+        must_not_contain=["הרומה תמרב", "חאלו\"םחאלומ", ")2000("],
+        must_not_match=[
+            r"(?m)^#+ \d{1,4}$",  # a page number is not a heading
+            r"(?m)^#+ [\u05d0-\u05ea]$",  # nor is a drop cap
+            r"(?m)^\| +\|(?: +\|){3,}",  # a table row with nothing in it
+        ],
+        must_not_warn=["missing"],
+    ),
+    Check(
+        # Three columns of prose with a table spanning columns 1 and 2, and a
+        # download stamp running up the margin. The table hid the gutter
+        # between columns 1 and 2 and the stamp's one-letter lines outvoted
+        # the prose, so the columns came out interleaved line by line and the
+        # table as a ragged pipe grid -- with only a "layout is not clean"
+        # warning to show for it.
+        name="Journal PDF (5pp) -- three columns, table across two, margin stamp",
+        fixture="ada_standards_three_columns_table.pdf",
+        must_contain=["Expert consensus or clinical experience"],
+        must_not_match=[
+            r"development\s+lists of conference",  # column 1 and 2 on one line
+            r"\|\s*the methodologist",  # a column's text inside a pipe grid
+        ],
+        must_not_warn=["is not clean"],
+    ),
     Check(
         name="Curriculum PDF (86pp) -- mirrored headings/TOC, majority-vote fix",
         fixture="curriculum_toc_headings.pdf",
@@ -218,7 +288,6 @@ CHECKS: list[Check] = [
         max_violations=21,
         min_hebrew_fraction=0.5,
         must_contain=[
-            "דמות הבוגרת והבוגר. המדיניות הפדגוגית הלאומית",
             "תנ\"ך ומורשת",
             # Mixed-direction lines: the Latin term between its two Hebrew
             # halves, brackets the right way round.
@@ -229,7 +298,16 @@ CHECKS: list[Check] = [
         # unmirrored. The old decisiveness test still called it "decisive"
         # (a swap-variant scored differently) and kept it mirrored on
         # every page instead of deferring to the page's majority.
-        must_not_contain=["תימואלה תיגוגדפה תוינידמה .רגובהו תרגובה תומד"],
+        #
+        # Since 2026-11-02 that title is dropped as a running header (it is the
+        # first line of 20 pages), so this check no longer sees it in either
+        # orientation: the mirrored form stays forbidden, and the correct form
+        # is forbidden too, to pin that it is dropped. The orientation of the
+        # title is not guarded by this document any more.
+        must_not_contain=[
+            "תימואלה תיגוגדפה תוינידמה .רגובהו תרגובה תומד",
+            "דמות הבוגרת והבוגר. המדיניות הפדגוגית הלאומית",
+        ],
         # Sentence punctuation must end a Hebrew line, not start it: a mirrored
         # line reordered with the bidi algorithm used to come out as
         # `.מהרה ...`. 108 lines of this document did before the tidy pass.
@@ -275,8 +353,11 @@ CHECKS: list[Check] = [
         # (8.9 per 1,000) of Hebrew letters mixed with ASCII punctuation.
         # Measured baseline on the current code. It was 73 while the counter
         # split a pointed word at each mark (`מִינְיוּם` gave a "word" `ינ`);
-        # it now reads letters only.
-        max_violations=21,
+        # it now reads letters only. 22 since 2026-10-31: a ruled table in
+        # the experiment instructions that used to come out as reversed
+        # fragments (`.עוציבה`) now reads correctly, and one word of it is
+        # counted.
+        max_violations=22,
         min_hebrew_fraction=0.5,
         # Its Hebrew subset fonts carry a ToUnicode map built from the
         # character codes (33 -> "!", 48 -> "0" ...) while the glyph names
@@ -342,7 +423,6 @@ CHECKS: list[Check] = [
             "1.3 כלי עזר:\nמפת הסקרנות שלי\nהאתגר הפדגוגי\nתלמידים מתקשים לזהות",
             # A heading a little above its column, on a page that used to be
             # taken for a table and came out mirrored (`תורפס תריקס 2`).
-            'המטרה הפדגוגית\nלהילחם ישירות ב"אשליית',
             # The space InDesign writes on top of a line's last letter.
             "יצירת מסגרת עבודה ברורה ומוסכמת, שמורידה\n",
             "אפשרות למשוב על תהליך החשיבה ולא רק\n",
@@ -355,6 +435,9 @@ CHECKS: list[Check] = [
             "לשלב הבא.",
         ],
         must_not_contain=["תורפס תריקס", ")AI(", "| ---"],
+        # A card with a heading is a callout block (quote), the heading in bold
+        # directly above its own text.
+        must_match=[r'המטרה הפדגוגית\*\*\n>\n> להילחם ישירות ב"אשליית'],
         must_not_match=[
             r"(?m)^\s*(?:- )?[.,:;!?]+\s*[א-ת]",
             # Columns are read right to left: 1.1 before 1.2, 6.1 before 6.2.
@@ -383,6 +466,24 @@ CHECKS: list[Check] = [
         ],
         expect_needs_confirmation=False,
         min_length=300,
+    ),
+    Check(
+        name="Curriculum annex (27pp) -- highlighted multi-line table cells, page 27 is an image",
+        # A three-column ruled table whose cells hold up to 49 lines, with
+        # every cell partly highlighted. Each highlight is a filled
+        # rectangle the table detector reads as a small table of its own,
+        # and the multi-line cells made the converter drop the real table;
+        # the word-position fallback then split it into ten sparse columns
+        # with reversed headers and `)תועש 7(` for `(7 שעות)`.
+        fixture="curriculum_annex_highlighted_tables.pdf",
+        must_contain=["פתרון משוואות ללא מספרים מכוונים", "התחום האלגברי – כיתה ז"],
+        # The last page of the algebra table holds only the tail of a row
+        # that a page break cut -- one row, three columns. It was rejected as
+        # a stray rect, so its cells came out as loose lines under the table.
+        must_not_match=[r"\)תועש", r"(?m)^בשני נעלמים ופתרון שאלות"],
+        must_warn=["(page 27)"],
+        must_not_warn=["brackets back to front"],
+        expect_needs_confirmation=False,
     ),
     Check(
         name="Hebrew text with reversed brackets -- must land in Needs review",
@@ -515,6 +616,68 @@ CHECKS: list[Check] = [
         expect_needs_confirmation=False,
     ),
     Check(
+        name="Science assessment booklet (130pp) -- scrambled font tables, learned from OCR",
+        # The text layer's ToUnicode tables lie: the space is a letter, digits
+        # are letters, the alphabet is shuffled (`הערכה` decodes `האדךה`), final
+        # letters hide under `&` `'` `!`. Reading every page from its image
+        # worked but threw away the exact text. font_learning.py learns each
+        # font's table by voting against the OCR words, so about half of the
+        # pages keep their exact text; the rest (rotated tables, pointed words
+        # in fonts it cannot learn) come from OCR. Slow: OCR of 130 pages.
+        fixture="science_assessment_scrambled_fonts.pdf",
+        min_hebrew_fraction=0.5,
+        must_contain=[
+            "המתבצעת על–ידי צוותים בית–ספריים ותואמת את הצרכים הספציפיים שלהם.",
+            # question-number column of the rotated mapping pages (OCR read the alef as N)
+            "| 15א ",
+        ],
+        must_not_match=[
+            r"\(cid:\d+\)", r"מומל[!'&]", r"בגו['&!]", r"\| N\d",
+            # page numbers as headings, glued bullets: text-layer page furniture
+            r"(?m)^#+ \d+$", r"(?m)^•[^ ]",
+        ],
+        must_warn=["the other pages keep their exact text"],
+        expect_needs_confirmation=False,
+        slow=True,
+        timeout=900,
+    ),
+    Check(
+        name="Ministry teaching unit (16pp) -- running header on every page, justified text, bullets",
+        # A Ministry of Education unit, picked up as a copy of a copy. The report: the
+        # running header and page number came out as a line of their own on
+        # every page (`משרד החינוך n המינהל ...`, the `n` being a square
+        # bullet), `מ ב ו א` stayed letter by letter, the title's sin dot
+        # stood on the sheva before it, a bullet's first line was cut off
+        # from the rest by a blank line, and every justified line had double
+        # spaces. The whole-document pdfminer pass, kept because it did not
+        # split any pointed word, caused all but the first two.
+        fixture="instruction_unit_running_headers.pdf",
+        min_hebrew_fraction=0.5,
+        must_contain=[
+            "איך מְשַׂחקים?",
+            # Headings by size, sub-headings by bold, the title largest.
+            "# איך מְשַׂחקים?\n",
+            "\n## מבוא\n",
+            "\n#### במליאה\n- מסבירים לתלמידים",
+            "בעבר הילדים שיחקו משחקי חברה רבים, חלקם בבית, על הרצפה או סביב",
+            # A bullet's lines stay together.
+            "שבו יהיו\nהוראות למשחקי חצר ששיחקו המבוגרים של היום",
+            # A patah at the edge between two letters stays on the shin.
+            "שהמשַחקים נמצאים בו",
+            # paragraphs are set apart on the page by a wider line gap
+            "ביותר.\n\nחוקיהם של משחקי שכונה",
+        ],
+        must_not_contain=["משרד החינוך n", "\x0c"],
+        must_not_match=[
+            r"(?<=\S)  +(?=\S)",  # a justified line's extra width
+            r"(?m)^[א-ת](?: [א-ת]){2,}$",  # letter-spaced heading
+            r"(?m)^\d{1,2}$",  # a page number on its own
+            r"(?m)^#+ .*ביותר\.$",  # a bold word at a line end is not a heading
+        ],
+        must_not_warn=["niqqud", "hit an internal error"],
+        expect_needs_confirmation=False,
+    ),
+    Check(
         name="Mirrored Hebrew text -- must land in Needs review",
         # The same worksheet with every line reversed, as text extracted in
         # visual order comes out. The one standing positive case for the
@@ -526,14 +689,19 @@ CHECKS: list[Check] = [
     # -- Slow (--full only): scans, read by Docling's OCR. The pair pins both
     # sides of the "does this OCR output read as text" gate.
     Check(
-        name="Scanned Hebrew PDF (no text layer) -- OCR noise must land in Needs review",
+        name="Scanned Hebrew PDF (no text layer) -- re-read by Indra OCR, announced",
         synthetic_fixture="hebrew_scan_no_text_layer.pdf",
         # No text layer means no letters to sample, so it is routed to
         # Docling, whose OCR cannot read Hebrew and returns Latin-looking
-        # noise. That used to be delivered as a clean conversion.
+        # noise (it used to be delivered as a clean conversion, then flagged
+        # for review). The driver now re-reads the page images with Indra
+        # OCR, which does read Hebrew. Without the engine or its bundled
+        # weights the old outcome returns: noise, needs_confirmation True.
         max_hebrew_fraction=0.15,
-        must_warn=["has no text layer"],
-        expect_needs_confirmation=True,
+        must_contain=["זהו מסמך בדיקה בעברית", "סימני פיסוק: נקודה"],
+        must_warn=["read from its image"],
+        must_not_warn=["does not read as text"],
+        expect_needs_confirmation=False,
         slow=True,
         timeout=400,
     ),
@@ -680,6 +848,10 @@ def run_check(
         if needle in markdown:
             problems.append(f"found text that should have been fixed: {needle!r}")
 
+    for pattern in check.must_match:
+        if not re.search(pattern, markdown):
+            problems.append(f"nothing matches {pattern!r}")
+
     for pattern in check.must_not_match:
         found = list(re.finditer(pattern, markdown))
         if found:
@@ -807,6 +979,199 @@ def check_docling_crash_falls_back(python_bin: Path, driver: Path) -> tuple[str,
     return "PASS", []
 
 
+def check_warnings_name_pages(python_bin: Path, driver: Path) -> tuple[str, list[str]]:
+    """
+    A warning is only useful in the app if it says where to look. Five pages of
+    plain English text with a small image on pages 2, 3 and 5 are converted
+    with markitdown and put through the driver's own validation, whatever
+    engine the driver would pick for such a file: the image note must name
+    the pages, with consecutive pages collapsed into a range.
+    """
+    import os
+
+    pdf_path = SYNTHETIC_FIXTURES_DIR / "english_images_on_some_pages.pdf"
+    if not pdf_path.is_file():
+        return "FAIL", [f"fixture not found: {pdf_path}"]
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); import convert_driver as d; "
+        "from markitdown import MarkItDown; "
+        "text = MarkItDown().convert(sys.argv[2]).text_content; "
+        "print(json.dumps({'warnings': d._validate(text)[0], "
+        "'format': [d._format_pages(p) for p in ([3], [3, 5, 6, 7], list(range(1, 40, 2)))]}))"
+    )
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [str(python_bin), "-B", "-c", code, str(driver.parent), str(pdf_path)],
+        capture_output=True, text=True, timeout=120, env=env,
+    )
+    if proc.returncode != 0:
+        return "FAIL", [f"could not run the validation: {proc.stderr.strip()[-300:]}"]
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError) as exc:
+        return "FAIL", [f"unusable output: {exc}"]
+    problems = []
+    expected = "3 image(s) across 3 page(s) (pages 2\u20133, 5)"
+    if not any(expected in w for w in data["warnings"]):
+        problems.append(f"no warning contains {expected!r}: {data['warnings']}")
+    if data["format"][:2] != ["page 3", "pages 3, 5\u20137"] or not data["format"][2].endswith("more ranges"):
+        problems.append(f"page list formatting is off: {data['format']}")
+    return ("FAIL", problems) if problems else ("PASS", [])
+
+
+def check_layout_damage_is_caught_and_repaired(python_bin: Path, driver: Path) -> tuple[str, list[str]]:
+    """
+    The driver must notice text whose letters are right but whose layout is
+    damaged (padded lines, letter-spaced headings, page-break characters, a
+    header repeated at every page), and re-read the PDF page by page when that
+    happens, whatever the document. Three parts, none tied to one PDF:
+    the detector on synthetic damaged and clean text; the repair loop with the
+    extraction stubbed (damaged unless the page-by-page reading is requested);
+    and the real extraction honouring that request.
+    """
+    import os
+
+    fixture = FIXTURES_DIR / "instruction_unit_running_headers.pdf"
+    code = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1]); import convert_driver as d
+pad = "\n".join("שלום   עולם   טוב" for _ in range(8))
+clean = "\n".join(f"שורה מספר {i} של טקסט רגיל לגמרי" for i in range(40))
+header = "\n".join(("כותרת עליונה שחוזרת בכל עמוד\n" + "\n".join(f"גוף {p}-{i}" for i in range(16))) for p in range(6))
+out = {
+    "padded": [w for w, _n in d._structure_defects(pad)],
+    "letters": [w for w, _n in d._structure_defects("# מ ב ו א\n\nטקסט")] ,
+    "letters2": [w for w, _n in d._structure_defects("מ ב ו א\nש ל ו ם")],
+    "feed": [w for w, _n in d._structure_defects("a\x0cb")],
+    "header": [w for w, _n in d._structure_defects(header)],
+    "clean": d._structure_defects(clean),
+    "table": d._structure_defects("| a  |  b |\n| --- | --- |\n" * 20),
+}
+template = "\n".join(
+    ("בעקבות קריאת קטע המידע – נדע...\n" if p in (0, 1, 4, 9, 10, 20, 21) else "") + "\n".join(f"גוף {p}-{i}" for i in range(16 + 40 * (p % 3)))
+    for p in range(24)
+)
+out["template"] = d._structure_defects(template)
+damaged = pad + "\n" + clean
+def fake(path):
+    return clean if os.environ.get("MARKITDOWN_PDF_FORCE_PAGES") else damaged
+d._run_markitdown = fake
+text, warnings, needs, name = d._repair("x.pdf", damaged, False)
+out["repair"] = [name, text == clean, needs]
+print(json.dumps(out, ensure_ascii=False))
+'''
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [str(python_bin), "-B", "-c", code, str(driver.parent)],
+        capture_output=True, text=True, timeout=120, env=env,
+    )
+    if proc.returncode != 0:
+        return "FAIL", [f"could not run the detector: {proc.stderr.strip()[-300:]}"]
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError) as exc:
+        return "FAIL", [f"unusable output: {exc}"]
+    problems = []
+    for key in ("padded", "feed", "header"):
+        if not data[key]:
+            problems.append(f"damage not detected: {key}")
+    if not data["letters2"]:
+        problems.append("damage not detected: letters2")
+    if data["template"]:
+        problems.append(f"content that recurs irregularly was called a running header: {data['template']}")
+    if data["clean"] or data["table"]:
+        problems.append(f"false alarm on clean text: {data['clean']} {data['table']}")
+    if data["repair"] != ["page-by-page layout reading", True, False]:
+        problems.append(f"repair did not choose the page-by-page reading: {data['repair']}")
+    if fixture.is_file():
+        code2 = (
+            "import sys; from markitdown import MarkItDown; "
+            "print(MarkItDown().convert(sys.argv[1]).text_content)"
+        )
+        proc = subprocess.run(
+            [str(python_bin), "-B", "-c", code2, str(fixture)],
+            capture_output=True, text=True, timeout=180,
+            env=dict(env, MARKITDOWN_PDF_FORCE_PAGES="1"),
+        )
+        if "\n## מבוא\n" not in proc.stdout or "\x0c" in proc.stdout:
+            problems.append("the extraction ignored MARKITDOWN_PDF_FORCE_PAGES")
+    return ("FAIL", problems) if problems else ("PASS", [])
+
+
+def check_undecoded_characters(
+    python_bin: Path, engine_dir: Path | None = None, vendor_src: Path | None = None
+) -> tuple[str, list[str]]:
+    """
+    A font whose ToUnicode CMap drops the codes at the edges of its runs
+    leaves `(cid:N)` in the text (a real 395-page teacher's guide: 8,086 of
+    them, passing validation silently). Two parts, neither tied to one PDF:
+    the gap-fill on a CMap shaped like that font's, and the validator
+    refusing text that still contains such characters. `engine_dir` and
+    `vendor_src` exist so the check can be pointed at an older tree to see
+    it fail.
+    """
+    import os
+
+    engine_dir = engine_dir or PROJECT_ROOT / "engine"
+    vendor_src = vendor_src or PROJECT_ROOT / "engine" / "vendor" / "markitdown" / "src"
+    code = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[2])
+import convert_driver as d
+from markitdown.converters import _pdf_converter as m
+cmap = {0xfd + i: chr(0x5d0 + i) for i in range(19)}          # alef..ayin
+cmap.update({0x111: "פ", 0x112: "ץ", 0x114: "ק", 0x115: "ר", 0x116: "ש", 0x117: "ת"})
+cmap.update({0x11 + i: str(i) for i in range(9)})              # digits 0-8
+cmap[0x03] = " "
+m._fill_truncated_run_gaps(cmap)
+ascii_only = {0x11 + i: str(i) for i in range(9)}              # no Hebrew: leave alone
+m._fill_truncated_run_gaps(ascii_only)
+bad = "\n".join(f"שורה מספר {i}(cid:14) טקסט מ(cid:275)יאות(cid:15)" for i in range(5))
+good = "\n".join(f"שורה מספר {i}, טקסט רגיל לגמרי." for i in range(5))
+tl = [(1, "עמוד א תקין"), (2, "עמוד ב מ(cid:275)יאות"), (3, "עמוד ג תקין")]
+ocr = [(1, "OCR א"), (2, "OCR ב"), (3, "OCR ג")]
+merged = d._merge_text_layer_and_ocr(tl, ocr)
+mismatch = d._merge_text_layer_and_ocr(tl, ocr[:2])
+blank = d._merge_text_layer_and_ocr([tl[0], tl[2]], ocr)
+print(json.dumps({
+    "merged": merged, "mismatch": mismatch, "blank": blank,
+    "final_pe": cmap.get(0x110), "tsadi": cmap.get(0x113), "nine": cmap.get(0x1a),
+    "stray": cmap.get(0x10), "no_hebrew_untouched": sorted(ascii_only) == list(range(0x11, 0x1a)),
+    "bad": d._validate(bad)[1], "good": d._validate(good)[1],
+}, ensure_ascii=False))
+'''
+    proc = subprocess.run(
+        [str(python_bin), "-B", "-c", code, str(engine_dir), str(vendor_src)],
+        capture_output=True, text=True, timeout=120,
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+    )
+    if proc.returncode != 0:
+        return "FAIL", [f"could not run the check: {proc.stderr.strip()[-300:]}"]
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError) as exc:
+        return "FAIL", [f"unusable output: {exc}"]
+    problems = []
+    for key, want in (("final_pe", "ף"), ("tsadi", "צ"), ("nine", "9")):
+        if data[key] != want:
+            problems.append(f"gap not filled: {key} = {data[key]!r}, expected {want!r}")
+    if data["stray"] is not None:
+        problems.append(f"a code outside every run was guessed: {data['stray']!r}")
+    if not data["no_hebrew_untouched"]:
+        problems.append("a font with no Hebrew letters was changed")
+    if data["merged"] != "עמוד א תקין\n\nOCR ב\n\nעמוד ג תקין":
+        problems.append(f"per-page merge wrong: {data['merged']!r}")
+    if data["blank"] != "עמוד א תקין\n\nOCR ב\n\nעמוד ג תקין":
+        problems.append(f"a page missing from the text layer did not take the OCR: {data['blank']!r}")
+    if data["mismatch"] is not None:
+        problems.append("a merge of readings covering different pages was not refused")
+    if data["bad"] is not True:
+        problems.append("text full of (cid:N) was not flagged for review")
+    if data["good"] is not False:
+        problems.append("clean text was flagged")
+    return ("FAIL", problems) if problems else ("PASS", [])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--full", action="store_true", help="also run slow Docling-routed checks")
@@ -867,6 +1232,30 @@ def main() -> int:
     if not args.only:
         name = "Table rendering -- width without vowel points, direction of mixed and number-only tables"
         status, notes = check_table_rendering(python_bin)
+        print(f"[{status}] {name}", flush=True)
+        for note in notes:
+            print(f"       {note}", flush=True)
+        if status == "FAIL":
+            failed.append(name)
+
+        name = "Warnings name the pages they are about"
+        status, notes = check_warnings_name_pages(python_bin, driver)
+        print(f"[{status}] {name}", flush=True)
+        for note in notes:
+            print(f"       {note}", flush=True)
+        if status == "FAIL":
+            failed.append(name)
+
+        name = "Layout damage is detected and the PDF is re-read page by page"
+        status, notes = check_layout_damage_is_caught_and_repaired(python_bin, driver)
+        print(f"[{status}] {name}", flush=True)
+        for note in notes:
+            print(f"       {note}", flush=True)
+        if status == "FAIL":
+            failed.append(name)
+
+        name = "Undecoded (cid:N) characters are filled where provable and flagged otherwise"
+        status, notes = check_undecoded_characters(python_bin)
         print(f"[{status}] {name}", flush=True)
         for note in notes:
             print(f"       {note}", flush=True)

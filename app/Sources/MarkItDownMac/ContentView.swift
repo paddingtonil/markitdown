@@ -9,6 +9,7 @@ final class ConversionViewModel: ObservableObject {
     @Published var isDropTargeted: Bool = false
     @Published var serviceUnavailableMessage: String?
     @Published var showSaveAllSheet: Bool = false
+    @Published var showWebImportSheet: Bool = false
 
     private var service: ConversionService?
 
@@ -40,12 +41,75 @@ final class ConversionViewModel: ObservableObject {
     }
 
     func addFiles(_ urls: [URL]) {
-        for url in urls {
+        for url in Self.expandFolders(urls) {
             let file = DroppedFile(url: url)
             files.append(file)
             enqueue(file.id)
         }
     }
+
+    /// Replaces every folder in `urls` with the files inside it, at any
+    /// depth, so a dropped folder converts like its contents were dropped
+    /// one by one. Plain files pass through untouched, even when
+    /// `shouldConvert` would reject them: naming a file explicitly is the
+    /// user's call, whereas a folder's contents are only guessed at.
+    /// Within a folder the order is stable (Finder-style name order).
+    static func expandFolders(_ urls: [URL]) -> [URL] {
+        let fm = FileManager.default
+        var result: [URL] = []
+        for url in urls {
+            var isDirectory: ObjCBool = false
+            let exists = fm.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            // A package (e.g. a .pages bundle) is a folder on disk but a
+            // single document to the user, so it is not opened up. Decided
+            // by extension, not by the system's package flag: in the app
+            // that flag was seen to treat an ordinary folder with an odd
+            // extension (`name.gqet`) as a package, so it was never opened.
+            let isPlainFolder = exists && isDirectory.boolValue
+                && !packageExtensions.contains(url.pathExtension.lowercased())
+            guard isPlainFolder else {
+                result.append(url)
+                continue
+            }
+            let enumerator = fm.enumerator(
+                at: url,
+                includingPropertiesForKeys: [.isRegularFileKey, .isPackageKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            )
+            var inside: [URL] = []
+            while let child = enumerator?.nextObject() as? URL {
+                let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .isPackageKey])
+                // A package (a .pages or .key bundle) counts as one document.
+                let isDocument = values?.isRegularFile == true || values?.isPackage == true
+                if isDocument && shouldConvert(child) {
+                    inside.append(child)
+                }
+            }
+            inside.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            result.append(contentsOf: inside)
+        }
+        return result
+    }
+
+    /// Decides whether a file found *inside a dropped folder* gets queued.
+    /// Hidden files (.DS_Store and the like) are already skipped before
+    /// this is called.
+    private static func shouldConvert(_ url: URL) -> Bool {
+        folderExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// Folder extensions that mark a single document, not a folder to open.
+    private static let packageExtensions: Set<String> = [
+        "pages", "key", "numbers", "rtfd", "app", "bundle", "framework", "xcodeproj"
+    ]
+
+    /// The document types a folder drop picks up: Word, PDF, HTML and
+    /// PowerPoint. Anything else in the folder is left out; drop such a
+    /// file by itself to convert it anyway. Pages and Keynote are not
+    /// here because the engine cannot read them.
+    private static let folderExtensions: Set<String> = [
+        "docx", "pdf", "html", "htm", "pptx"
+    ]
 
     private func index(of id: DroppedFile.ID) -> Int? {
         files.firstIndex { $0.id == id }
@@ -57,6 +121,15 @@ final class ConversionViewModel: ObservableObject {
             return
         }
         guard current?.id != id, !waitingIDs.contains(id) else { return }
+        // A folder that reaches here is a document package (.pages, .key,
+        // .rtfd...), since plain folders were already opened by
+        // `expandFolders`. The converter reads files only and would fail
+        // with the opaque "Is a directory"; say what it is instead.
+        if let idx = index(of: id),
+           (try? files[idx].url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            update(id, status: .failed("\"\(files[idx].displayName)\" is a document package (like a Pages or Keynote file), not a single file, and can't be converted. Export it to .docx, .pptx or .pdf first."))
+            return
+        }
         update(id, status: .pending)
         waitingIDs.append(id)
         startNextIfIdle()
@@ -73,6 +146,8 @@ final class ConversionViewModel: ObservableObject {
             let task = Task {
                 do {
                     let output = try await service.convert(fileURL: url)
+                    setCompleteness(id, output.completeness)
+                    setImageCount(id, output.imageCount)
                     if output.needsConfirmation {
                         update(id, status: .needsReview(markdown: output.markdown, warnings: output.warnings))
                     } else {
@@ -92,6 +167,24 @@ final class ConversionViewModel: ObservableObject {
     private func update(_ id: DroppedFile.ID, status: DroppedFile.Status) {
         guard let idx = index(of: id) else { return }
         files[idx].status = status
+    }
+
+    private func setCompleteness(_ id: DroppedFile.ID, _ note: String?) {
+        guard let idx = index(of: id) else { return }
+        files[idx].completeness = note
+    }
+
+    /// Saves the pictures of `source` into `folder`; returns `markdown` with links to them.
+    func exportImages(of source: URL, to folder: URL, markdown: String) async throws -> String {
+        guard let service else {
+            throw ConversionError.launchFailed(serviceUnavailableMessage ?? "Python runtime unavailable.")
+        }
+        return try await service.exportImages(fileURL: source, folder: folder, markdown: markdown)
+    }
+
+    private func setImageCount(_ id: DroppedFile.ID, _ count: Int?) {
+        guard let idx = index(of: id) else { return }
+        files[idx].imageCount = count
     }
 
     func retry(_ file: DroppedFile) {
@@ -120,6 +213,17 @@ final class ConversionViewModel: ObservableObject {
         }
     }
 
+    /// Empties the whole queue: stops the running conversion, drops the
+    /// waiting ones, and deletes the saved snapshot so the files don't come
+    /// back at the next launch or window reopen.
+    func clearAll() {
+        waitingIDs.removeAll()
+        current?.task.cancel()
+        files.removeAll()
+        expandedID = nil
+        QueuePersistence.clear()
+    }
+
     /// Tapping a collapsed converted card expands it in place; tapping the
     /// open one collapses it back. Only one card is expanded at a time.
     /// Works for `.needsReview` too, since the user needs to see the
@@ -144,6 +248,7 @@ final class ConversionViewModel: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject private var viewModel: ConversionViewModel
     @EnvironmentObject private var settings: AppSettings
+    @State private var showClearConfirmation = false
 
     var body: some View {
         ZStack {
@@ -161,7 +266,10 @@ struct ContentView: View {
 
                 Group {
                     if viewModel.files.isEmpty {
-                        EmptyStateView(onChooseFile: chooseFile)
+                        EmptyStateView(
+                            onChooseFile: chooseFile,
+                            onImportWebsite: { viewModel.showWebImportSheet = true }
+                        )
                     } else {
                         FileStreamView(onChooseFile: chooseFile)
                     }
@@ -196,34 +304,61 @@ struct ContentView: View {
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 if !viewModel.files.isEmpty {
-                    Text("\(viewModel.files.count) file\(viewModel.files.count == 1 ? "" : "s")")
-                        .font(.caprasimo(16))
-                        .foregroundStyle(DS.Color.text)
+                    FileCountLabel(files: viewModel.files)
                 }
             }
-            if !viewModel.files.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        viewModel.showSaveAllSheet = true
-                    } label: {
-                        Label("Save all", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(PrimaryPillButtonStyle())
-                }
-            }
+            .withoutSystemBackground()
+
+            // One item holding all the buttons, so their order and spacing
+            // are ours. Settings is last so it stays put when the other two
+            // appear.
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    openSettings()
-                } label: {
-                    Image(systemName: "gearshape")
-                        .foregroundStyle(DS.Color.neutral700)
+                HStack(spacing: 8) {
+                    if !viewModel.files.isEmpty {
+                        Button {
+                            viewModel.showSaveAllSheet = true
+                        } label: {
+                            Label("Save all", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(ToolbarPillButtonStyle(prominent: true))
+                        .disabled(viewModel.doneFiles.isEmpty)
+                        .help("Save all converted files")
+
+                        Button {
+                            showClearConfirmation = true
+                        } label: {
+                            Label("Clear history", systemImage: "trash")
+                        }
+                        .buttonStyle(ToolbarPillButtonStyle())
+                        .help("Remove all files from the list")
+                    }
+
+                    Button {
+                        openSettings()
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    .buttonStyle(ToolbarPillButtonStyle())
+                    .help("Open Settings")
                 }
-                .buttonStyle(.plain)
-                .help("Settings")
             }
+            .withoutSystemBackground()
+        }
+        .confirmationDialog(
+            "Clear all files from the list?",
+            isPresented: $showClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear history", role: .destructive) { viewModel.clearAll() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Converted Markdown that you haven't saved will be lost.")
         }
         .sheet(isPresented: $viewModel.showSaveAllSheet) {
             SaveAllSheet()
+        }
+        .sheet(isPresented: $viewModel.showWebImportSheet) {
+            WebImportSheet()
         }
     }
 
@@ -243,7 +378,7 @@ struct ContentView: View {
     private func chooseFile() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.prompt = "Convert"
         if panel.runModal() == .OK {

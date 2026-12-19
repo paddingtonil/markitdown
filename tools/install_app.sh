@@ -74,6 +74,18 @@ verify_bundle() {
         || fail "$label: missing executable Contents/MacOS/$EXECUTABLE_NAME"
     [[ -f "$app/Contents/Resources/convert_driver.py" ]] \
         || fail "$label: missing Contents/Resources/convert_driver.py"
+    [[ -f "$app/Contents/Resources/web_import.py" ]] \
+        || fail "$label: missing Contents/Resources/web_import.py"
+    [[ -f "$app/Contents/Resources/diagnostics.py" ]] \
+        || fail "$label: missing Contents/Resources/diagnostics.py"
+    [[ -f "$app/Contents/Resources/completeness.py" ]] \
+        || fail "$label: missing Contents/Resources/completeness.py"
+    [[ -f "$app/Contents/Resources/font_learning.py" ]] \
+        || fail "$label: missing Contents/Resources/font_learning.py"
+    [[ -f "$app/Contents/Resources/pdf_extras.py" ]] \
+        || fail "$label: missing Contents/Resources/pdf_extras.py"
+    [[ -f "$app/Contents/Resources/image_export.py" ]] \
+        || fail "$label: missing Contents/Resources/image_export.py"
     [[ -x "$py" ]] || fail "$label: missing bundled Python (python-runtime/bin/python3)"
     [[ -d "$app/Contents/Resources/hf-cache" ]] \
         || fail "$label: missing Contents/Resources/hf-cache (offline Docling models)"

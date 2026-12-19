@@ -2,14 +2,17 @@ import SwiftUI
 import AppKit
 
 /// The "Save all" sheet: pick a destination folder and write every
-/// `.done` file's Markdown to `<destination>/<basename>.md`, matching the
-/// naming used by the existing per-file Save As.
+/// `.done` file's Markdown there, either as one `<basename>.md` per file
+/// (a number is added to a name that is already taken) or merged into a
+/// single document.
 struct SaveAllSheet: View {
     @EnvironmentObject private var viewModel: ConversionViewModel
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
 
     @State private var destinationPath: String = ""
+    @State private var mergeIntoOne: Bool = false
+    @State private var mergedName: String = "Merged"
 
     private var doneFiles: [DroppedFile] {
         viewModel.doneFiles
@@ -24,17 +27,37 @@ struct SaveAllSheet: View {
         }
     }
 
+    /// The name each file will be saved under in separate-files mode.
+    private var filenames: [DroppedFile.ID: String] {
+        DroppedFile.uniqueMarkdownFilenames(for: doneFiles)
+    }
+
+    /// The merged file's name: what the user typed, with path separators
+    /// removed and `.md` ensured.
+    private var mergedFilename: String {
+        var name = mergedName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.lowercased().hasSuffix(".md") { name = String(name.dropLast(3)) }
+        if name.isEmpty { name = "Merged" }
+        return name + ".md"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("Save \(doneFiles.count) Markdown file\(doneFiles.count == 1 ? "" : "s")")
+            Text(title)
                 .font(.caprasimo(22))
                 .foregroundStyle(DS.Color.text)
 
             pathRow
 
-            summary
+            mergeOptions
 
-            Spacer(minLength: 0)
+            ScrollView {
+                summary
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             HStack {
                 Spacer()
@@ -46,11 +69,18 @@ struct SaveAllSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 480, height: 340)
+        .frame(width: 480, height: 420)
         .background(Color.white)
         .onAppear {
             destinationPath = settings.defaultSaveLocationPath
         }
+    }
+
+    private var title: String {
+        if mergeIntoOne {
+            return "Save \(doneFiles.count) file\(doneFiles.count == 1 ? "" : "s") as one document"
+        }
+        return "Save \(doneFiles.count) Markdown file\(doneFiles.count == 1 ? "" : "s")"
     }
 
     private var pathRow: some View {
@@ -74,6 +104,28 @@ struct SaveAllSheet: View {
         }
     }
 
+    private var mergeOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Merge into one document", isOn: $mergeIntoOne)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 13))
+                .foregroundStyle(DS.Color.text)
+
+            if mergeIntoOne {
+                HStack(spacing: 8) {
+                    Text("File name")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DS.Color.neutral700)
+                    TextField("Merged", text: $mergedName)
+                        .textFieldStyle(.roundedBorder)
+                    Text(".md")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DS.Color.neutral700)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var summary: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -81,12 +133,21 @@ struct SaveAllSheet: View {
                 Text("No converted files are ready to save yet.")
                     .font(.system(size: 12))
                     .foregroundStyle(DS.Color.neutral700)
+            } else if mergeIntoOne {
+                Text("Will save \(mergedFilename), in this order:")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DS.Color.neutral700)
+                ForEach(doneFiles) { file in
+                    Text("• \(file.displayName)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DS.Color.neutral700)
+                }
             } else {
                 Text("Will save:")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DS.Color.neutral700)
                 ForEach(doneFiles) { file in
-                    Text("• \(file.suggestedMarkdownFilename)")
+                    Text("• \(filenames[file.id] ?? file.suggestedMarkdownFilename)")
                         .font(.system(size: 12))
                         .foregroundStyle(DS.Color.neutral700)
                 }
@@ -125,12 +186,31 @@ struct SaveAllSheet: View {
         }
     }
 
+    /// Every file's Markdown under a heading with its file name, in queue
+    /// order, separated by a horizontal rule. The heading keeps the source
+    /// visible, which matters when the result is fed to an LLM.
+    private func mergedMarkdown() -> String {
+        doneFiles.compactMap { file -> String? in
+            guard case .done(let markdown, _) = file.status else { return nil }
+            let body = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "# \(file.displayName)\n\n\(body)"
+        }
+        .joined(separator: "\n\n---\n\n") + "\n"
+    }
+
     private func save() {
         let destination = URL(fileURLWithPath: destinationPath, isDirectory: true)
-        for file in doneFiles {
-            guard case .done(let markdown, _) = file.status else { continue }
-            let target = destination.appendingPathComponent(file.suggestedMarkdownFilename)
-            try? markdown.write(to: target, atomically: true, encoding: .utf8)
+        if mergeIntoOne {
+            let target = destination.appendingPathComponent(mergedFilename)
+            try? mergedMarkdown().write(to: target, atomically: true, encoding: .utf8)
+        } else {
+            let names = filenames
+            for file in doneFiles {
+                guard case .done(let markdown, _) = file.status else { continue }
+                let name = names[file.id] ?? file.suggestedMarkdownFilename
+                let target = destination.appendingPathComponent(name)
+                try? markdown.write(to: target, atomically: true, encoding: .utf8)
+            }
         }
         dismiss()
     }

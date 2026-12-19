@@ -19,6 +19,10 @@ struct DroppedFile: Identifiable, Equatable {
     let id: UUID
     let url: URL
     var status: Status
+    /// The driver's completeness line, once the file has been converted.
+    var completeness: String?
+    /// Content pictures of a PDF that can be saved beside the Markdown (see `ConversionOutput.imageCount`).
+    var imageCount: Int?
 
     init(url: URL, status: Status = .pending) {
         self.id = UUID()
@@ -33,6 +37,29 @@ struct DroppedFile: Identifiable, Equatable {
     /// Suggested filename for "Save As…": <original-basename>.md
     var suggestedMarkdownFilename: String {
         url.deletingPathExtension().lastPathComponent + ".md"
+    }
+
+    /// Markdown file names for saving a batch, with a number added to any
+    /// name that an earlier file in the batch already took (`report.md`,
+    /// `report 2.md`, `report 3.md`). Two sources collide whenever they
+    /// share a base name, even with different extensions (`a.pdf`,
+    /// `a.docx`) or different folders. Compared ignoring case, because
+    /// the Mac's disk does.
+    static func uniqueMarkdownFilenames(for files: [DroppedFile]) -> [DroppedFile.ID: String] {
+        var taken = Set<String>()
+        var names: [DroppedFile.ID: String] = [:]
+        for file in files {
+            let base = file.url.deletingPathExtension().lastPathComponent
+            var candidate = base + ".md"
+            var number = 2
+            while taken.contains(candidate.lowercased()) {
+                candidate = "\(base) \(number).md"
+                number += 1
+            }
+            taken.insert(candidate.lowercased())
+            names[file.id] = candidate
+        }
+        return names
     }
 
     /// Uppercased file extension, used as a lightweight "file type" label
