@@ -30,5 +30,16 @@ check("body text is kept", all(f"עוד טקסט על {w}{w}." in c for w, c in 
 rows = [f"טקסט {w}\n\n| שם הפריט בטבלה | כמות לכל קבוצה |" for w in WORDS]
 check("a table row repeated on every page is kept", pdf._drop_running_headers(rows) == rows)
 
+# The same header mirrored on some pages, and a short button on every page.
+title = "דמות הבוגרת והבוגר. המדיניות הפדגוגית הלאומית"
+pages = [
+    f"תוכן העניינים\n{title if n % 3 else title[::-1]}\nטקסט שונה על {w} בלבד\nשורה אחרונה על {w}"
+    for n, w in enumerate("נמלים דבורים עצים נהרות הרים ציפורים דגים פרחים כוכבים".split())
+]
+cleaned = pdf._drop_running_headers(pages)
+check("a mirrored running header is dropped too", not any("תומד" in c or "דמות" in c for c in cleaned), cleaned[0])
+check("a short line on every page is dropped", not any("העניינים" in c for c in cleaned), cleaned[0])
+check("the pages' own lines stay", all("טקסט שונה" in c and "שורה אחרונה" in c for c in cleaned), cleaned[0])
+
 print(f"\n{len(failures)} failure(s)" if failures else "\nall passed")
 sys.exit(1 if failures else 0)

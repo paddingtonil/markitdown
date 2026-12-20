@@ -3086,6 +3086,41 @@ def _extract_contents_page(page: Any) -> str | None:
     return "\n".join(lines)
 
 
+def _chars_beside(
+    page: Any, box: tuple[float, float, float, float], others: list[tuple]
+) -> list[dict]:
+    """The page's visible characters level with `box` but outside it and
+    outside every box of `others`."""
+
+    def within(char: dict, area: tuple) -> bool:
+        x, y = (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2
+        return area[0] <= x <= area[2] and area[1] <= y <= area[3]
+
+    return [
+        char
+        for char in page.chars
+        if char["text"].strip()
+        and within(char, (float("-inf"), box[1], float("inf"), box[3]))
+        and not any(within(char, area) for area in (box, *others))
+    ]
+
+
+def _text_beside(page: Any, box: tuple[float, float, float, float]) -> list[str]:
+    """Text to the right and to the left of a table, each as one segment."""
+    left, top, right, bottom = box
+    page_x0, page_top, page_x1, page_bottom = page.bbox
+    top, bottom = max(top, page_top), min(bottom, page_bottom)
+    out = []
+    for x0, x1 in ((max(right, page_x0), page_x1), (page_x0, min(left, page_x1))):
+        if x1 - x0 < 5 or bottom - top < 5:
+            continue
+        region = page.crop((x0, top, x1, bottom))
+        text = _fix_hebrew_page_text(_strip_pua(_extract_banded_region_text(region)))
+        if text:
+            out.append(text)
+    return out
+
+
 def _extract_page_with_line_tables(page: Any) -> str | None:
     """
     Extracts a page's content preferring pdfplumber's own line/rect-based
@@ -3205,8 +3240,19 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
                     < _DENSE_TABLE_MAX_EMPTY_FRACTION * sum(len(row) for row in data)
                 ]
 
-    # (top, bottom, the box's text) for each table, in page order.
-    boxes: list[tuple[float, float, str]] = []
+    # A frame with more text beside it than inside is a drawing at the page's
+    # edge, not a table: on a policy document the thumb tab with the page
+    # number, as tall as the page, replaced the whole text of every even page.
+    areas = [tuple(table.bbox) for table, _ in found]
+    found = [
+        (table, data)
+        for table, data in found
+        if len(_chars_beside(page, tuple(table.bbox), areas))
+        <= sum(len("".join((cell or "").split())) for row in data for cell in row)
+    ]
+
+    # (top, bottom, the box's text, left, right) for each table, in page order.
+    boxes: list[tuple[float, float, str, float, float]] = []
     for columns, rows in grids:
         if len(rows) <= 3:
             # A heading row over a single row of text: columns of prose in
@@ -3229,12 +3275,14 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
             text = _markdown_table_from_cells(
                 [row for row in grid_tables[0].extract() if any(row)]
             )
-        boxes.append((rows[0], rows[-1], text))
-    grid_spans = [(top, bottom) for top, bottom, _ in boxes]
+        boxes.append((rows[0], rows[-1], text, columns[0], columns[-1]))
+    grid_spans = [(box[0], box[1]) for box in boxes]
     for table, data in found:
         top, bottom = table.bbox[1], table.bbox[3]
         if not any(top < span_bottom and bottom > span_top for span_top, span_bottom in grid_spans):
-            boxes.append((top, bottom, _markdown_table_from_cells(data)))
+            boxes.append(
+                (top, bottom, _markdown_table_from_cells(data), table.bbox[0], table.bbox[2])
+            )
     if not boxes:
         return None
 
@@ -3246,7 +3294,8 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
     boxes.sort(key=lambda box: box[0])
     segments: list[str] = []
     cursor = page_top
-    for top, bottom, box_text in boxes:
+    areas = [(left, top, right, bottom) for top, bottom, _text, left, right in boxes]
+    for top, bottom, box_text, left, right in boxes:
         if top > cursor + 2:
             region = page.crop((page_x0, cursor, page_x1, top))
             text = _fix_hebrew_page_text(_strip_pua(_extract_banded_region_text(region)))
@@ -3254,6 +3303,13 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
                 segments.append(text)
         if box_text:
             segments.append(box_text)
+        # The regions above and below a table span the page; what stands beside
+        # it is in neither of them.
+        area = (left, top, right, bottom)
+        others = [other for other in areas if other != area]
+        level_with_another = any(o[1] < bottom and o[3] > top for o in others)
+        if not level_with_another and _chars_beside(page, area, others):
+            segments += _text_beside(page, area)
         cursor = max(cursor, bottom)
 
     if cursor < page_bottom - 2:
@@ -3808,6 +3864,10 @@ def _drop_running_headers(chunks: list[str]) -> list[str]:
     of at least a third of the pages, and at least three. Edge only, because
     the same long line in the middle of pages is content: an instruction
     repeated on every worksheet.
+
+    The same letters in another order are the same header: a title can come out
+    mirrored on some pages. A shorter line (a "Contents" button) is one when it
+    is at the edge of at least half of the pages, and at least six.
     """
     if len(chunks) < 4:
         return chunks
@@ -3827,12 +3887,37 @@ def _drop_running_headers(chunks: list[str]) -> list[str]:
     repeated = {
         key for key, pages in pages_with_key.items() if pages >= max(3, len(chunks) // 3)
     }
-    if not repeated:
-        return chunks
-    result = []
+    edge_letters: list[dict[int, str]] = []
+    pages_with_letters: dict[str, int] = {}
+    for chunk in chunks:
+        lines = chunk.split("\n")
+        filled = [i for i, line in enumerate(lines) if line.strip()]
+        letters = {
+            i: _letters_key(lines[i])
+            for i in set(filled[:2] + filled[-2:])
+            if not lines[i].startswith(("|", "\x00"))
+        }
+        edge_letters.append(letters)
+        for key in set(letters.values()):
+            pages_with_letters[key] = pages_with_letters.get(key, 0) + 1
+    repeated_letters = {
+        key
+        for key, pages in pages_with_letters.items()
+        if len(key) >= 4 and pages >= max(6, len(chunks) / 2)
+    }
     for chunk, keys in zip(chunks, edge_keys):
         lines = chunk.split("\n")
-        kept = [line for i, line in enumerate(lines) if keys.get(i) not in repeated]
+        repeated_letters |= {_letters_key(lines[i]) for i, key in keys.items() if key in repeated}
+    if not repeated and not repeated_letters:
+        return chunks
+    result = []
+    for chunk, keys, letters in zip(chunks, edge_keys, edge_letters):
+        lines = chunk.split("\n")
+        kept = [
+            line
+            for i, line in enumerate(lines)
+            if keys.get(i) not in repeated and letters.get(i) not in repeated_letters
+        ]
         result.append("\n".join(kept).strip("\n"))
     return result
 

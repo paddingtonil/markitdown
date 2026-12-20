@@ -66,6 +66,8 @@ cp "$PROJECT_ROOT/engine/diagnostics.py" "$RESOURCES_DIR/diagnostics.py"
 cp "$PROJECT_ROOT/engine/completeness.py" "$RESOURCES_DIR/completeness.py"
 cp "$PROJECT_ROOT/engine/font_learning.py" "$RESOURCES_DIR/font_learning.py"
 cp "$PROJECT_ROOT/engine/pdf_extras.py" "$RESOURCES_DIR/pdf_extras.py"
+cp "$PROJECT_ROOT/engine/ocr_pages.py" "$RESOURCES_DIR/ocr_pages.py"
+cp "$PROJECT_ROOT/engine/second_reading.py" "$RESOURCES_DIR/second_reading.py"
 cp "$PROJECT_ROOT/engine/image_export.py" "$RESOURCES_DIR/image_export.py"
 
 # Bundle the pre-downloaded docling/Hugging Face model cache (built by

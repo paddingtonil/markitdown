@@ -751,6 +751,9 @@ def _repair(path: str, text: str, ocr_derived: bool) -> tuple[str, list[str], bo
     return best_text, warnings, needs, name
 
 
+_SPARSE_TABLE_SHARE = 1 / 3
+
+
 def _mostly_empty_table_rows(markdown: str) -> list[str]:
     """
     Table rows with at most one filled cell and at least three empty ones: the
@@ -758,15 +761,24 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
     a table that is not one (a contents page, a row of display lettering).
     The separator row of a table is not one.
     """
-    rows = []
-    for line in markdown.splitlines():
+    rows: list[str] = []
+    table: list[str] = []
+    sparse: list[str] = []
+    for line in [*markdown.splitlines(), ""]:
         stripped = line.strip()
-        if not stripped.startswith("|") or re.fullmatch(r"[|\s:\-]+", stripped) and "-" in stripped:
+        if not stripped.startswith("|"):
+            # A few such rows in a full table are its section titles.
+            if len(sparse) >= _SPARSE_TABLE_SHARE * len(table):
+                rows += sparse
+            table, sparse = [], []
             continue
+        if re.fullmatch(r"[|\s:\-]+", stripped) and "-" in stripped:
+            continue
+        table.append(line)
         cells = stripped.strip("|").split("|")
         empty = sum(1 for cell in cells if not cell.strip())
         if empty >= 3 and len(cells) - empty <= 1:
-            rows.append(line)
+            sparse.append(line)
     return rows
 
 
@@ -926,9 +938,8 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
     unread = [line for line in markdown.splitlines() if _UNREADABLE_HEADING in line]
     if unread:
         warnings.append(
-            f"{len(unread)} headings are in a decorative font that could not be "
-            "read and are marked " + _UNREADABLE_HEADING + ". The body text is "
-            "not affected." + _where(unread)
+            f"{len(unread)} headings or labels are in a decorative font that could "
+            "not be read and are marked " + _UNREADABLE_HEADING + "." + _where(unread)
         )
     if _display_font_repairs:
         wrong, right = next(iter(_display_font_repairs.items()))
@@ -944,7 +955,8 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
         warnings.append(
             f"{len(empty_rows)} table rows are almost empty -- the columns of a "
             "table may have been split in the wrong places, or text that is not "
-            "a table was read as one. The words are there, but check the layout."
+            "a table (a diagram, a form) was read as one. Compare them with the "
+            "original."
             + _where(empty_rows)
         )
 
@@ -953,7 +965,7 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
     for what, count in _structure_defects(markdown):
         warnings.append(
             f"The layout of the text is not clean: {count} x {what}. "
-            "The words are all there, but the formatting may need tidying."
+            "This is about the formatting, which may need tidying."
         )
 
     return warnings, needs_confirmation
@@ -1185,19 +1197,26 @@ def _locate_indra_model_dir() -> str | None:
 
 def _indra_worker(path: str) -> int:
     """Child-process side of `_read_with_indra`: OCRs every page of `path`
-    and prints {"pages": [markdown, ...]}. Any failure is a non-zero exit."""
+    and prints {"pages": [markdown, ...], "doubtful": [page number, ...],
+    "layers": [hidden text, ...]} (see ocr_pages.read_pdf).
+    Any failure is a non-zero exit."""
     _exit_when_parent_dies()
     try:
         import indra_ocr
+        import ocr_pages
 
         model_dir = _locate_indra_model_dir()
         converter = indra_ocr.load(
             path=model_dir, mode="ocr", threads=max(1, (os.cpu_count() or 2) - 1)
         )
-        pages = [page.markdown for _index, page in converter.convert(path)]
+        pages, doubtful, layers = ocr_pages.read_pdf(converter, path)
     except Exception:
         return 1
-    json.dump({"pages": pages}, sys.stdout, ensure_ascii=False)
+    json.dump(
+        {"pages": pages, "doubtful": doubtful, "layers": layers},
+        sys.stdout,
+        ensure_ascii=False,
+    )
     return 0
 
 
@@ -1208,18 +1227,24 @@ class _HtmlTableCollector(HTMLParser):
         super().__init__()
         self.rows: list[list[str]] = []
         self._cell: list[str] | None = None
+        self._span = 1
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
         if tag == "tr":
             self.rows.append([])
         elif tag in ("td", "th") and self.rows:
             self._cell = []
+            span = dict(attrs).get("colspan") or ""
+            self._span = int(span) if span.isdecimal() and 0 < int(span) < 100 else 1
         elif tag == "br" and self._cell is not None:
             self._cell.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("td", "th") and self._cell is not None and self.rows:
             self.rows[-1].append(" ".join("".join(self._cell).split()))
+            # A pipe table has no spans: empty cells keep the cells that follow
+            # in their own columns.
+            self.rows[-1].extend([""] * (self._span - 1))
             self._cell = None
 
     def handle_data(self, data: str) -> None:
@@ -1270,6 +1295,10 @@ def _indra_tables_to_markdown(markdown: str) -> str:
         _repair_alef_read_as_n(rows)
         width = max(len(row) for row in rows)
         rows = [row + [""] * (width - len(row)) for row in rows]
+        # A column with no text in any row is a gap or a ruling, not a column.
+        used = [col for col in range(width) if any(row[col] for row in rows)]
+        rows = [[row[col] for col in used] for row in rows]
+        width = len(used)
         lines = ["| " + " | ".join(c.replace("|", "\\|") for c in row) + " |" for row in rows]
         lines.insert(1, "| " + " | ".join("---" for _ in range(width)) + " |")
         return "\n".join(lines)
@@ -1287,7 +1316,15 @@ _TWIN_DOMINANCE = 5
 _AYIN_TSADI = {"צ": "ע"}
 _HEBREW_DOCUMENT_MIN_LETTERS = 200
 
+# A Latin title ("InfoMed") is a title, not an unreadable Hebrew one.
+_LATIN_TITLE_PATTERN = re.compile(r"[A-Za-z]{5,}")
+
 _display_font_repairs: dict[str, str] = {}
+_DOUBTFUL_PAGE_SHARE = 0.05
+# Text of the pages the OCR itself was unsure of, by page number.
+_doubtful_pages: dict[int, str] = {}
+# The scan's own hidden text, page by page; [] when there is none to be trusted.
+_hidden_text: list[str] = []
 
 
 def _ayin_tsadi_twins(word: str) -> list[str]:
@@ -1298,12 +1335,18 @@ def _ayin_tsadi_twins(word: str) -> list[str]:
     ]
 
 
-def _repair_display_fonts(pages: list[str]) -> list[str]:
-    """Display fonts: (1) a word with a tsadi whose twin with an ayin is seen in >=3 paragraph
-    lines, and at least 5x as often in paragraphs as the word itself, is
-    replaced by the twin (everywhere, since Indra also leaks these misreadings
-    into subtitles and list items); (2) a heading with no Hebrew letter becomes
-    _UNREADABLE_HEADING, an empty heading is dropped. Other paragraph words are untouched."""
+def _repair_display_fonts(
+    pages: list[str], hidden_text: list[str] | None = None
+) -> list[str]:
+    """Display fonts: (1) a word with a tsadi that stands in a heading, and whose
+    twin with an ayin is seen in >=3 paragraph lines at least as often as the word
+    itself, is replaced by the twin in headings and other short lines, and in
+    paragraphs when the twin is 5x as common. A word never seen in a heading is
+    left alone however rare it is: being rarer than its twin says what the book
+    is about, not that the word was misread (in a schoolbook with many
+    נוער/ערכים/בעל this turned the correct נוצר/צרכים/בצל into them); (2) a heading with no Hebrew letter becomes
+    _UNREADABLE_HEADING, an empty heading is dropped. Other paragraph words are untouched.
+    A word that the scan's `hidden_text` has too was read correctly: never replaced."""
     _display_font_repairs.clear()
     all_text = "\n".join(pages)
     if len(re.findall(r"[א-ת]", all_text)) < _HEBREW_DOCUMENT_MIN_LETTERS:
@@ -1325,10 +1368,12 @@ def _repair_display_fonts(pages: list[str]) -> list[str]:
         for word in _HEBREW_WORD_PATTERN.findall(line)
     }
 
+    confirmed = set(_HEBREW_WORD_PATTERN.findall("\n".join(hidden_text or [])))
     fixes: dict[str, str] = {}
+    paragraph_fixes: dict[str, str] = {}
     for line in all_text.splitlines():
         for word in _HEBREW_WORD_PATTERN.findall(line):
-            if word in fixes:
+            if word in fixes or word in confirmed or word not in heading_words:
                 continue
             own = paragraph_counts.get(word, 0)
             count, best = max(
@@ -1338,15 +1383,15 @@ def _repair_display_fonts(pages: list[str]) -> list[str]:
             # The twin must be a word of the body text, and far commoner there
             # than this word: a pair like ציר/עיר with similar counts is two
             # real words, not a misreading.
-            # A word seen in a heading is evidence of a display font, so the
-            # twin only has to be the commoner of the two there.
-            dominance = 1 if word in heading_words else _TWIN_DOMINANCE
-            if count >= _TWIN_MIN_PARAGRAPH_COUNT and count >= dominance * own:
+            if count >= _TWIN_MIN_PARAGRAPH_COUNT and count >= own:
                 fixes[word] = best
+                if count >= _TWIN_DOMINANCE * own:
+                    paragraph_fixes[word] = best
     _display_font_repairs.update(fixes)
 
     def fix_words(line: str) -> str:
-        return _HEBREW_WORD_PATTERN.sub(lambda m: fixes.get(m.group(0), m.group(0)), line)
+        known = paragraph_fixes if is_paragraph(line) else fixes
+        return _HEBREW_WORD_PATTERN.sub(lambda m: known.get(m.group(0), m.group(0)), line)
 
     cleaned = []
     for page in pages:
@@ -1357,12 +1402,53 @@ def _repair_display_fonts(pages: list[str]) -> list[str]:
                 title = heading.group(2).strip()
                 if not title:
                     continue
-                if not re.search(r"[א-ת]", title):
+                if not re.search(r"[א-ת]", title) and not _LATIN_TITLE_PATTERN.search(title):
                     out.append(f"{heading.group(1)} {_UNREADABLE_HEADING}")
                     continue
             out.append(fix_words(line))
         cleaned.append(re.sub(r"\n{3,}", "\n\n", "\n".join(out)))
     return cleaned
+
+
+def _join_spaced_letters(pages: list[str]) -> list[str]:
+    """
+    A title set with wide letter spacing is read as single letters, and the gaps
+    between its words are lost with them ("ב ח י ר ת ה ק ס ד ה"). The letters are
+    joined and divided into words the document itself uses, with as few words as
+    possible; a line that cannot be divided so is left as it is.
+    """
+    counts: dict[str, int] = {}
+    for page in pages:
+        for line in page.splitlines():
+            for word in re.findall(r"(?<![א-ת])[א-ת]{2,}(?![א-ת])", line):
+                counts[word] = counts.get(word, 0) + 1
+    if not counts:
+        return pages
+    longest = max(map(len, counts))
+
+    def divide(letters: str) -> str | None:
+        # best[i]: (number of words, -commonness, words) for the first i letters
+        best: list[tuple | None] = [(0, 0, ())] + [None] * len(letters)
+        for end in range(1, len(letters) + 1):
+            for start in range(max(0, end - longest), end):
+                word = letters[start:end]
+                if best[start] is None or word not in counts:
+                    continue
+                words, common, parts = best[start]
+                option = (words + 1, common - counts[word], (*parts, word))
+                if best[end] is None or option < best[end]:
+                    best[end] = option
+        return " ".join(best[-1][2]) if best[-1] else None
+
+    def join(line: str) -> str:
+        match = re.match(r"^(#{1,6} )?([א-ת](?: [-–־א-ת]){4,})$", line.strip())
+        if not match:
+            return line
+        pieces = re.split(r"( [-–־] )", match.group(2))
+        pieces[::2] = [divide(piece.replace(" ", "")) for piece in pieces[::2]]
+        return line if None in pieces else (match.group(1) or "") + "".join(pieces)
+
+    return ["\n".join(join(line) for line in page.split("\n")) for page in pages]
 
 
 def _read_with_indra(path: str) -> str | None:
@@ -1377,15 +1463,24 @@ def _read_with_indra(path: str) -> str | None:
     if importlib.util.find_spec("indra_ocr") is None or _locate_indra_model_dir() is None:
         return None
     try:
-        pages = _run_worker_subprocess(_INDRA_WORKER_FLAG, path)["pages"]
+        reading = _run_worker_subprocess(_INDRA_WORKER_FLAG, path)
+        pages = reading["pages"]
     except Exception:
         return None
     chunks = [
         chunk.strip()
-        for chunk in _repair_display_fonts(
-            [_indra_tables_to_markdown(page).strip() for page in pages]
+        for chunk in _join_spaced_letters(
+            _repair_display_fonts(
+                [_indra_tables_to_markdown(page).strip() for page in pages],
+                reading.get("layers"),
+            )
         )
     ]
+    _hidden_text[:] = reading.get("layers") or []
+    _doubtful_pages.clear()
+    _doubtful_pages.update(
+        (number, chunks[number - 1]) for number in reading.get("doubtful", [])
+    )
     try:
         from markitdown.converters import _pdf_converter
 
@@ -1726,11 +1821,29 @@ def _record_diagnostics(path: str, outcome: str, warnings: list[str], route: lis
         pass
 
 
+def _compare_with_hidden_text() -> tuple[str, str, str | None] | None:
+    """Like _check_completeness, against the scan's hidden text. None without it."""
+    chunks = [chunk for _number, chunk in _current_pages()]
+    if not _hidden_text or len(chunks) != len(_hidden_text):
+        return None
+    import second_reading
+
+    note, warning, lost = second_reading.report(
+        second_reading.compare(_hidden_text, chunks)
+    )
+    if warning is None:
+        return "verified", note, None
+    return "missing", note, f"{warning} Check {_format_pages(lost)}."
+
+
 def _check_completeness(path: str, text: str, route: list[str]) -> tuple[str, str, str | None]:
     """Compares the result with a second reading of the source (completeness.py)."""
-    # Page images were read because the file's own text could not be trusted,
-    # so there is nothing reliable to compare the result with.
+    # Page images were read because the file's own text could not be trusted as
+    # a source. A scan's hidden text can still be good enough to check against.
     if "indra" in route:
+        compared = _compare_with_hidden_text()
+        if compared is not None:
+            return compared
         return (
             "unverifiable",
             "Completeness not verified: the text was read from page images",
@@ -1883,6 +1996,19 @@ def main() -> int:
             if not ocr_needs or (not ocr_derived and _badness(ocr_text) < _badness(text)):
                 text, warnings, needs_confirmation = ocr_text, ocr_warnings, ocr_needs
                 route.append("indra")
+                # Not in _validate: only the OCR knows how sure it was.
+                unsure = [n for n, chunk in _doubtful_pages.items() if chunk in text]
+                if unsure:
+                    # One picture page, often the cover, is worth a note; many
+                    # such pages make the whole result unreliable.
+                    if len(unsure) > _DOUBTFUL_PAGE_SHARE * len(_current_pages()):
+                        needs_confirmation = True
+                    ocr_warnings.append(
+                        "Most of the text on these pages could not be read, so "
+                        "words are missing or wrong there: "
+                        + _format_pages(unsure)
+                        + ". Compare them with the original."
+                    )
                 warnings.insert(
                     0,
                     (

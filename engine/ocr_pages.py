@@ -1,0 +1,306 @@
+"""
+Page-level checks around Indra OCR, run in the OCR worker of convert_driver.py.
+
+Indra returns a confidence for every line, and its Markdown drops it. Three
+faults of real books are visible only there or in the line boxes:
+
+1. A page read the wrong way round. An upright form was turned by 180 degrees
+   and came out as 1,400 Latin "words"; a page with an upright title above a
+   sideways newspaper article stayed unturned and lost the whole article.
+   `read_page` re-reads a page of low confidence at the other rotations.
+2. Newspaper columns taken for a table, with the columns' lines interleaved row
+   by row. `_column_text` writes them column after column.
+3. An ornament between paragraphs read as a heading such as "80".
+
+Confidence says nothing about text that was never seen. Where the scan has a
+hidden text layer, `read_pdf` also compares each page with it (second_reading.py)
+and reads a page that lost text again.
+"""
+
+import re
+import statistics
+
+import second_reading
+
+# Mean line confidence: 0.81 or more on every correctly read text page of the
+# book this was measured on, 0.29 and 0.64 on the two read the wrong way round.
+_RETRY_BELOW = 0.75
+_DOUBTFUL_BELOW = 0.7
+_MIN_LINES = 20
+_SURE_LINE = 0.85
+# Another rotation has to read clearly more than the one Indra chose.
+_TURN_GAIN = 1.5
+
+_LETTER = re.compile(r"[^\W\d_]")
+_HEBREW = re.compile(r"[א-ת]")
+_WORD = re.compile(r"[^\W\d_]{2,}")
+_TABLE = re.compile(r"<table>.*?</table>", re.DOTALL)
+
+
+def mean_confidence(page) -> float:
+    return statistics.fmean(line.conf for line in page.lines) if page.lines else 1.0
+
+
+def is_doubtful(page) -> bool:
+    """True for a page with many lines most of which could not be read."""
+    return len(page.lines) >= _MIN_LINES and mean_confidence(page) < _DOUBTFUL_BELOW
+
+
+def _sure_letters(page) -> int:
+    return sum(
+        len(_LETTER.findall(line.text)) for line in page.lines if line.conf >= _SURE_LINE
+    )
+
+
+def _turned(gray, quarter_turns: int):
+    import numpy as np
+
+    return np.ascontiguousarray(np.rot90(gray, -quarter_turns))
+
+
+def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
+    """(Markdown, doubtful) of one page image, read the right way round, or
+    turned by `turn` quarter turns when that is given."""
+    if turn is not None:
+        page = ocr(_turned(gray, turn), False)
+    else:
+        page = ocr(gray)
+        turn = (page.rotation // 90) % 4
+        if len(page.lines) >= _MIN_LINES and mean_confidence(page) < _RETRY_BELOW:
+            best, best_turn, score = page, turn, _TURN_GAIN * _sure_letters(page)
+            for other in range(4):
+                if other == turn:
+                    continue
+                candidate = ocr(_turned(gray, other), False)
+                if _sure_letters(candidate) > score:
+                    best, best_turn, score = candidate, other, _sure_letters(candidate)
+            page, turn = best, best_turn
+
+    markdown = _drop_ornament_headings(page.markdown or "", page.lines)
+    if "<table>" in markdown:
+        markdown = _untangle_columns(ocr, _turned(gray, turn), page, markdown)
+    if turn:
+        # The book's own title and introduction stay upright above an article
+        # printed sideways; the turned reading cannot see them.
+        upright = _upright_lines(ocr(gray, False), markdown)
+        markdown = "\n\n".join(upright + [markdown])
+    return markdown, is_doubtful(page)
+
+
+def _upright_lines(page, markdown: str) -> list[str]:
+    present = {row.lstrip("#").strip() for row in markdown.splitlines()}
+    return [
+        line.text.strip()
+        for line in page.lines
+        if line.conf >= _SURE_LINE
+        and _WORD.search(line.text)
+        and (len(_WORD.findall(line.text)) >= 2 or _HEBREW.search(line.text))
+        and line.text.strip() not in present
+    ]
+
+
+def _drop_ornament_headings(markdown: str, lines) -> str:
+    """Removes headings of at most three characters, none of them Hebrew, that
+    Indra itself was unsure of: a printer's ornament, not a title."""
+    confidence = {line.text.strip(): line.conf for line in lines}
+
+    def is_ornament(row: str) -> bool:
+        match = re.match(r"^#{1,6} +(.*)$", row)
+        if not match:
+            return False
+        title = match.group(1).strip()
+        return (
+            len(re.findall(r"\w", title)) <= 3
+            and not _HEBREW.search(title)
+            and confidence.get(title, 1.0) < 0.9
+        )
+
+    kept = [row for row in markdown.split("\n") if not is_ornament(row)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def _untangle_columns(ocr, gray, page, markdown: str) -> str:
+    """Replaces each `<table>` that is really newspaper columns by their text."""
+    blocks = [b for b in page.blocks if b["label"] == "Table"]
+
+    def words(text: str) -> set[str]:
+        return set(_WORD.findall(re.sub(r"<[^>]+>", " ", text)))
+
+    def replace(match: re.Match) -> str:
+        own = words(match.group(0))
+        if not own or not blocks:
+            return match.group(0)
+        block = max(blocks, key=lambda b: len(own & words(b.get("text") or "")))
+        return _column_text(ocr, gray, page.lines, block["bbox"]) or match.group(0)
+
+    return _TABLE.sub(replace, markdown)
+
+
+def column_grid(boxes: list, texts: list[str]) -> list[tuple[float, float]] | None:
+    """
+    The columns (left, right) of a block of newspaper text, or None when the
+    lines do not form one. Newspaper columns all have the same width and the
+    same gap, and most lines fill their column; the columns of a table have the
+    widths their contents need, and cells shorter than a line of prose.
+    """
+    if len(boxes) < 30:
+        return None
+    widths = [b[2] - b[0] for b in boxes]
+    # The width shared by most lines.
+    width = max(widths, key=lambda w: (sum(abs(v - w) <= 0.05 * w for v in widths), -w))
+    width = statistics.median(w for w in widths if abs(w - width) <= 0.05 * width)
+    full = [i for i, w in enumerate(widths) if abs(w - width) <= 0.08 * width]
+    if len(full) < 20 or statistics.median(len(texts[i]) for i in full) < 20:
+        return None
+    # An edge is where several lines begin or end: a stray mark beside the
+    # article, or one line that sticks out, must not move it.
+    long = [b for b, w in zip(boxes, widths) if w >= 0.92 * width]
+
+    def shared(edges: list[float]) -> list[float]:
+        return [e for e in edges if sum(abs(e - o) <= 0.03 * width for o in edges) >= 3]
+
+    left = min(shared([b[0] for b in long]), default=0)
+    right = max(shared([b[2] for b in long]), default=0)
+    count = int((right - left) / width)
+    if count < 3:
+        return None
+    gap = (right - left - count * width) / (count - 1)
+    if not 0 < gap <= 0.2 * width:
+        return None
+    columns = [(left + i * (width + gap), left + i * (width + gap) + width) for i in range(count)]
+    aligned = sum(min(abs(boxes[i][0] - c[0]) for c in columns) <= 0.12 * width for i in full)
+    return columns if aligned >= 0.8 * len(full) else None
+
+
+def _blank_at(gray, box, x0: float, x1: float) -> float | None:
+    """Middle of the widest empty strip of the line `box` between x0 and x1."""
+    crop = gray[int(box[1]) : int(box[3]) + 1, int(x0) : int(x1) + 1]
+    if crop.size == 0:
+        return None
+    empty = crop.min(axis=0) > 0.6 * float(crop.max())
+    best = start = 0
+    middle = None
+    for x, blank in enumerate([*empty, False]):
+        if not blank:
+            if x - start > best:
+                best, middle = x - start, x0 + (start + x) / 2
+            start = x + 1
+    return middle if best >= 5 else None
+
+
+def _column_text(ocr, gray, lines, bbox) -> str | None:
+    import numpy as np
+    from indra_ocr.rtl import flip
+
+    x0, y0, x1, y1 = bbox
+    inside = [
+        line
+        for line in lines
+        if line.text.strip()
+        and x0 - 5 <= (line.box[0] + line.box[2]) / 2 <= x1 + 5
+        and y0 - 5 <= (line.box[1] + line.box[3]) / 2 <= y1 + 5
+    ]
+    columns = column_grid([line.box for line in inside], [line.text for line in inside])
+    if not columns:
+        return None
+    width = columns[0][1] - columns[0][0]
+    gap = columns[1][0] - columns[0][1]
+
+    def column_of(box) -> int:
+        middle = (box[0] + box[2]) / 2
+        return min(range(len(columns)), key=lambda i: abs(sum(columns[i]) / 2 - middle))
+
+    placed: list[tuple[int, list, str]] = []
+    pieces: list[list] = []
+    for line in inside:
+        box = line.box
+        cuts = []
+        for (_, end), (begin, _) in zip(columns, columns[1:]):
+            if box[0] < end - 0.1 * width and box[2] > begin + 0.1 * width:
+                cut = _blank_at(gray, box, end - gap, begin + gap)
+                if cut is not None:
+                    cuts.append(cut)
+        if not cuts:
+            placed.append((column_of(box), box, line.text.strip()))
+            continue
+        edges = [box[0], *cuts, box[2]]
+        pieces += [[a, box[1], b, box[3]] for a, b in zip(edges, edges[1:]) if b - a > 8]
+    if pieces:
+        read = ocr.recognize(gray, np.asarray(pieces, np.float32))
+        for box, (text, _conf, _tokens) in zip(pieces, read):
+            if text.strip():
+                # `recognize` returns Hebrew in visual order.
+                placed.append((column_of(box), box, flip(text).strip()))
+
+    everything = " ".join(text for _, _, text in placed)
+    rtl = len(_HEBREW.findall(everything)) > 0.5 * len(_LETTER.findall(everything))
+    order = range(len(columns))
+    out = []
+    for index in reversed(order) if rtl else order:
+        paragraph: list[str] = []
+        for _, box, text in sorted(
+            (p for p in placed if p[0] == index), key=lambda p: p[1][1] + p[1][3]
+        ):
+            paragraph.append(text)
+            if text.endswith((".", "!", "?")) and box[2] - box[0] < 0.8 * width:
+                out.append(" ".join(paragraph))
+                paragraph = []
+        if paragraph:
+            out.append(" ".join(paragraph))
+    return "\n\n".join(out)
+
+
+def read_pdf(converter, path: str) -> tuple[list[str], list[int], list[str]]:
+    """(Markdown per page, numbers of the doubtful pages, hidden text per page)
+    of a PDF. The hidden text is [] when there is none to be trusted. A page that
+    fails comes back empty and doubtful; it does not end the document."""
+    import pypdfium2
+    from indra_ocr.document import _render
+
+    def image(index: int):
+        page = document[index]
+        return _render(page, converter.page_scale(page))
+
+    pages: list[str] = []
+    layers: list[str] = []
+    doubtful: set[int] = set()
+    document = pypdfium2.PdfDocument(path)
+    try:
+        for index in range(len(document)):
+            try:
+                layers.append(document[index].get_textpage().get_text_range())
+            except Exception:
+                layers.append("")
+            try:
+                markdown, unsure = read_page(converter.ocr, image(index))
+            except Exception:
+                markdown, unsure = "", True
+            pages.append(markdown)
+            if unsure:
+                doubtful.add(index + 1)
+        if not second_reading.is_trusted(layers, pages):
+            return pages, sorted(doubtful), []
+        _reread_lost_pages(converter.ocr, image, pages, layers, doubtful)
+    finally:
+        document.close()
+    return pages, sorted(doubtful), layers
+
+
+def _reread_lost_pages(ocr, image, pages: list[str], layers: list[str], doubtful: set[int]) -> None:
+    """Reads each page that lost text at all four rotations and keeps, in place,
+    the reading that misses the fewest words of the hidden text."""
+    for match in second_reading.compare(layers, pages):
+        if not match.lost_text:
+            continue
+        index = match.number - 1
+        theirs = second_reading.words(layers[index])
+        fewest = (theirs - second_reading.words(pages[index])).total()
+        for turn in range(4):
+            try:
+                markdown, unsure = read_page(ocr, image(index), turn)
+            except Exception:
+                continue
+            missing = (theirs - second_reading.words(markdown)).total()
+            if missing < fewest:
+                fewest, pages[index] = missing, markdown
+                (doubtful.add if unsure else doubtful.discard)(match.number)

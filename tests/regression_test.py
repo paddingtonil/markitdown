@@ -284,14 +284,18 @@ CHECKS: list[Check] = [
         fixture="national_pedagogy_policy_title_tie.pdf",
         # Measured baseline on the current code. One more than before the
         # 2026-10-10 reordering fix: a heading that used to stay mirrored
-        # (`תשרומו ך"נת`) now reads `תנ"ך ומורשת`, and `תנ` is counted.
-        max_violations=21,
+        # (`תשרומו ך"נת`) now reads `תנ"ך ומורשת`, and `תנ` is counted. One
+        # more since 2026-12-20, when the text of the even pages, until then
+        # lost beside a thumb tab, came back: 22 over nearly twice the text.
+        max_violations=22,
         min_hebrew_fraction=0.5,
         must_contain=[
             "תנ\"ך ומורשת",
             # Mixed-direction lines: the Latin term between its two Hebrew
             # halves, brackets the right way round.
             "הללו הוא תנועה מתפיסה פדגוגית מסורתית (Instructionalist) לתפיסת למידה עדכנית.",
+            # Page 6, beside the thumb tab.
+            "השינויים הדרמטיים איפשרו מרחבים חדשים של בחירה והתאמה",
         ],
         # The running-header title is made of proper nouns outside the
         # common-word list, so it scores identically mirrored and

@@ -68,6 +68,31 @@ check("tsadi word with a twin only 3x as common is kept", out[1] == "בצד", ou
 out = cd._repair_display_fonts([BODY + "\n\n" + side, "## בצד"])
 check("same word seen in a heading is corrected", out[1] == "## בעד", out[1])
 
+# A correct word that no heading contains is never replaced, however common its
+# ayin twin is in the book (seen in a real schoolbook: נוצר became נוער).
+made = "השאלה היא באיזו תקופה נוצר כל אחד מן הביטויים האלה ומה משמעותו בלשון ימינו"
+youth = "\n\n".join([line("נוער")] * 12)
+out = cd._repair_display_fonts([BODY + "\n\n" + youth + "\n\n" + made, "נוצר"])
+check("body word rarer than its twin is kept", made in out[0] and out[1] == "נוצר", out)
+check("and no correction is reported", not cd._display_font_repairs, cd._display_font_repairs)
+
+out = run("## InfoMed\n\nטקסט")
+check("Latin title is kept", "## InfoMed" in out[1], out[1])
+
+# Letter-spaced titles.
+words = "בחירת הקסדה המתאימה"
+spaced = "## " + " ".join(words.replace(" ", ""))
+out = cd._join_spaced_letters([f"הכותרת {words} באה בעמוד", spaced, "## א ב ג ד ה ו ז"])
+check("letter-spaced title is joined into the book's words", out[1] == "## " + words, out[1])
+check("letters that form no known words are left", out[2] == "## א ב ג ד ה ו ז", out[2])
+
+# Warnings.
+index = "\n".join(["| א | ב | ג | ד |", "| --- | --- | --- | --- |", "|  | כותרת |  |  |"]
+                  + ["| 1 | שם | חטיבה | 90 |"] * 9)
+check("section titles of a full table are not reported", cd._mostly_empty_table_rows(index) == [])
+broken = "\n".join(["| א |  |  |  |", "| --- | --- | --- | --- |"] + ["|  | מילה |  |  |"] * 5)
+check("a mostly empty table is reported", len(cd._mostly_empty_table_rows(broken)) == 6)
+
 out = run("## 12 ABC\n\nטקסט")
 check("heading without Hebrew becomes placeholder", "## [כותרת לא נקראה]" in out[1], out[1])
 
