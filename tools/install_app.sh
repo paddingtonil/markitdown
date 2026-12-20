@@ -86,6 +86,8 @@ verify_bundle() {
         || fail "$label: missing Contents/Resources/pdf_extras.py"
     [[ -f "$app/Contents/Resources/ocr_pages.py" ]] \
         || fail "$label: missing Contents/Resources/ocr_pages.py"
+    [[ -f "$app/Contents/Resources/ocr_tables.py" ]] \
+        || fail "$label: missing Contents/Resources/ocr_tables.py"
     [[ -f "$app/Contents/Resources/second_reading.py" ]] \
         || fail "$label: missing Contents/Resources/second_reading.py"
     [[ -f "$app/Contents/Resources/image_export.py" ]] \

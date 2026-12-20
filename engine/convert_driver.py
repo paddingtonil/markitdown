@@ -549,7 +549,7 @@ _FURNITURE_MIN_PAGES = 4
 def _strip_page_furniture(pages: dict[int, str]) -> dict[int, str]:
     """
     Removes the running header or footer the text layer repeats on page after
-    page (and the bare page number beside it). A line counts as furniture when
+    page (and the bare page number, beside it or alone). A line counts as furniture when
     the same words, ignoring digits and punctuation, stand among the first or
     last lines of at least `_FURNITURE_MIN_PAGES` pages and a quarter of them.
     """
@@ -572,12 +572,26 @@ def _strip_page_furniture(pages: dict[int, str]) -> dict[int, str]:
         key for key, where in seen.items()
         if len(where) >= _FURNITURE_MIN_PAGES and len(where) >= 0.25 * len(pages)
     }
-    if not furniture:
+    # The page number may stand alone, its running footer gone already. It runs
+    # with the pages: the same distance from the page's place in the file.
+    alone: dict[int, dict[int, int]] = {}
+    for number, per_line in edges.items():
+        lines = pages[number].splitlines()
+        for i in (per_line[:1] + per_line[-1:]) if per_line else []:
+            if _PAGE_NUMBER_LINE.match(lines[i].strip()):
+                printed = int(re.sub(r"\D", "", lines[i]))
+                alone.setdefault(printed - number, {})[number] = i
+    numbered = max(alone.values(), key=len, default={})
+    if len(numbered) < _FURNITURE_MIN_PAGES:
+        numbered = {}
+    if not furniture and not numbered:
         return dict(pages)
     cleaned = {}
     for number, chunk in pages.items():
         lines = chunk.splitlines()
         drop = {i for i, key in keys[number].items() if key in furniture}
+        if number in numbered:
+            drop.add(numbered[number])
         if drop:
             # a bare page number standing right beside the furniture
             for i in edges[number]:
@@ -618,6 +632,20 @@ def _table_rows(markdown: str) -> int:
 
 
 _COLLAPSED_TABLE_MIN_ROWS = 6
+
+
+def _lines_not_on_page(text_chunk: str, ocr_chunk: str) -> int:
+    """Lines of the text layer, outside tables, of which the OCR saw no word."""
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[א-ת]{2,}", text))
+
+    seen = words(ocr_chunk)
+    return sum(
+        1
+        for line in text_chunk.splitlines()
+        if not line.startswith("|") and len(words(line)) >= 2 and not words(line) & seen
+    )
 
 
 def _table_collapsed(text_chunk: str, ocr_chunk: str) -> bool:
@@ -665,6 +693,11 @@ def _merge_text_layer_and_ocr(
             # A symbol where a letter belongs is the same doubt as an undecoded
             # character: the page is read from the image instead.
             or (check_order and _hebrew_symbol_substitution_lines(chunk))
+            # Back-to-front pieces, or lines that cannot be seen on the page (the
+            # booklet's marking pages carry an older title under the new one).
+            # Cell by cell: the sound cells of a row would outvote a reversed one.
+            or (check_order and _reversed_bracket_lines(chunk.replace("|", "\n")))
+            or (check_order and _lines_not_on_page(chunk, ocr_by_page[number]) >= 3)
             or (check_order and _table_collapsed(chunk, ocr_by_page[number]))
             or (
                 check_order
@@ -759,8 +792,29 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
     Table rows with at most one filled cell and at least three empty ones: the
     sign of a table whose columns were found wrongly, or of text laid out like
     a table that is not one (a contents page, a row of display lettering).
-    The separator row of a table is not one.
+    The separator row of a table is not one, and neither is a row of a form
+    to be filled in: full column titles, and each row with only its own label
+    (a class list, a table of answers to tick).
     """
+
+    def is_blank_form(table: list[str]) -> bool:
+        cells = [[c.strip() for c in row.strip().strip("|").split("|")] for row in table]
+        cells = [row for row in cells if any(row)]
+        # The rows at the end that hold a label and nothing else.
+        first = len(cells)
+        while first and cells[first - 1][0] and not any(cells[first - 1][1:]):
+            first -= 1
+        labels = [row[0] for row in cells[first:]]
+        titles = cells[first - 1] if first else []
+        # Lines of a cell torn apart stand under a row that is filled in; a form
+        # has only its column titles above, in one row or two.
+        return (
+            len(labels) >= 2
+            and len(set(labels)) == len(labels)
+            and (first == 1 or (first == 2 and "" in cells[0]))
+            and titles.count("") <= max(1, len(titles) // 10)
+        )
+
     rows: list[str] = []
     table: list[str] = []
     sparse: list[str] = []
@@ -768,7 +822,7 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
         stripped = line.strip()
         if not stripped.startswith("|"):
             # A few such rows in a full table are its section titles.
-            if len(sparse) >= _SPARSE_TABLE_SHARE * len(table):
+            if sparse and len(sparse) >= _SPARSE_TABLE_SHARE * len(table) and not is_blank_form(table):
                 rows += sparse
             table, sparse = [], []
             continue
@@ -1237,7 +1291,7 @@ class _HtmlTableCollector(HTMLParser):
             span = dict(attrs).get("colspan") or ""
             self._span = int(span) if span.isdecimal() and 0 < int(span) < 100 else 1
         elif tag == "br" and self._cell is not None:
-            self._cell.append(" ")
+            self._cell.append("<br>")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("td", "th") and self._cell is not None and self.rows:

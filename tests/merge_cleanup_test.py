@@ -29,6 +29,13 @@ check("running footer removed from every page", all("חוברת הנחיות 104
 check("bare page numbers next to the footer removed", all(not any(l.strip() in {str(n), f"### {n}"} for l in cleaned[n].splitlines()) for n in cleaned))
 check("body text kept", "פסקה שנייה עם טקסט שונה לגמרי על גימלגימל." in cleaned[12] and "גוף הפרק." in cleaned[16] and "# פרק ב'" in cleaned[16])
 
+# Page numbers whose running footer is already gone, and a number that is not one.
+lone = {n: f"פסקה על {w} בלבד.\n\n### {n + 2}" for n, w in zip(range(10, 16), WORDS)}
+lone[16] = "התשובה היא\n\n100"
+cleaned = cd._strip_page_furniture(lone)
+check("lone page numbers removed", all("#" not in cleaned[n] for n in range(10, 16)), cleaned)
+check("another number at a page's end is kept", cleaned[16].endswith("100"), cleaned[16])
+
 # A line that appears on only a couple of pages is content, not furniture.
 few = {1: "ראשון\n\nשורה חוזרת בשתי עמודים בלבד", 2: "שורה חוזרת בשתי עמודים בלבד\n\nשני", 3: "שלישי", 4: "רביעי", 5: "חמישי"}
 check("a line on two pages is kept", cd._strip_page_furniture(few) == few, cd._strip_page_furniture(few))

@@ -1,5 +1,6 @@
 {
  "ada_standards_three_columns_table.pdf": {
+  "images": false,
   "lost": 1.3,
   "order": 98.05,
   "review": false,
@@ -7,6 +8,7 @@
   "unread": 0
  },
  "curriculum_annex_highlighted_tables.pdf": {
+  "images": false,
   "lost": 1.99,
   "order": 96.48,
   "review": false,
@@ -14,13 +16,15 @@
   "unread": 0
  },
  "curriculum_toc_headings.pdf": {
-  "lost": 1.8,
-  "order": 98.11,
+  "images": false,
+  "lost": 0.7,
+  "order": 98.69,
   "review": false,
-  "sparse": 10,
+  "sparse": 2,
   "unread": 0
  },
  "davidson_article_mirrored_text.pdf": {
+  "images": false,
   "lost": 0.19,
   "order": 98.25,
   "review": false,
@@ -28,6 +32,7 @@
   "unread": 0
  },
  "indesign_cards_mixed_direction.pdf": {
+  "images": false,
   "lost": 1.47,
   "order": 98.27,
   "review": false,
@@ -35,6 +40,7 @@
   "unread": 0
  },
  "instruction_unit_running_headers.pdf": {
+  "images": false,
   "lost": 6.97,
   "order": 92.4,
   "review": false,
@@ -42,6 +48,7 @@
   "unread": 0
  },
  "keilim_shluvim_rotated_tables_sidebars.pdf": {
+  "images": false,
   "lost": 3.24,
   "order": 97.65,
   "review": false,
@@ -49,13 +56,15 @@
   "unread": 0
  },
  "math_worksheet_empty_tables.pdf": {
+  "images": false,
   "lost": 25.45,
   "order": 57.32,
   "review": false,
-  "sparse": 35,
+  "sparse": 34,
   "unread": 0
  },
  "meitzav_spec_wrong_digits.pdf": {
+  "images": false,
   "lost": 4.43,
   "order": 94.79,
   "review": false,
@@ -63,6 +72,7 @@
   "unread": 0
  },
  "national_pedagogy_policy_title_tie.pdf": {
+  "images": false,
   "lost": 7.76,
   "order": 93.06,
   "review": false,
@@ -70,6 +80,7 @@
   "unread": 0
  },
  "reading_comprehension_bordered_table.pdf": {
+  "images": false,
   "lost": 1.59,
   "order": 96.95,
   "review": false,
@@ -77,17 +88,19 @@
   "unread": 0
  },
  "science_assessment_scrambled_fonts.pdf": {
-  "lost": 41.43,
-  "order": 41.95,
+  "images": true,
+  "lost": 41.56,
+  "order": 41.66,
   "review": false,
-  "sparse": 768,
+  "sparse": 4,
   "unread": 0
  },
  "text_question_scanned_hidden_layer.pdf": {
+  "images": true,
   "lost": 5.31,
-  "order": 91.95,
+  "order": 91.9,
   "review": false,
-  "sparse": 22,
+  "sparse": 25,
   "unread": 5
  }
 }

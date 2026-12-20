@@ -2089,6 +2089,14 @@ def _note_markdown(note: list[list[tuple[float, float, dict]]], body_size: float
     return "\n>\n".join("> " + part for part in parts)
 
 
+def _is_white(color: Any) -> bool:
+    """Pure white in gray, RGB or CMYK."""
+    values = color if isinstance(color, (list, tuple)) else [color]
+    if not values or not all(isinstance(v, (int, float)) for v in values):
+        return False
+    return all(v == 0 for v in values) if len(values) == 4 else all(v >= 0.999 for v in values)
+
+
 def _lift_shaded_boxes(page: Any) -> list[str]:
     """
     Takes the text of a shaded callout box off the page and returns it as a
@@ -2112,6 +2120,8 @@ def _lift_shaded_boxes(page: Any) -> list[str]:
         width, height = shape["x1"] - shape["x0"], shape["bottom"] - shape["top"]
         if (
             shape.get("fill")
+            # White is the paper, or the background of a table's cell.
+            and not _is_white(shape.get("non_stroking_color"))
             and width >= 80
             and height >= 80
             and 0.05 * page_area <= width * height <= 0.30 * page_area
@@ -3121,6 +3131,58 @@ def _text_beside(page: Any, box: tuple[float, float, float, float]) -> list[str]
     return out
 
 
+def _is_background(shape: dict) -> bool:
+    """A filled shape without an outline that is too thick to be a rule."""
+    return bool(
+        shape.get("object_type") == "rect"
+        and shape.get("fill")
+        and not shape.get("stroke")
+        and shape["x1"] - shape["x0"] > 3
+        and shape["bottom"] - shape["top"] > 3
+    )
+
+
+def _tables_from_rules(page: Any, tables: list[Any]) -> list[Any]:
+    """
+    Word paints a background behind every line of text in a table, and
+    `find_tables` takes the edges of each for rules: a cell of twelve lines
+    became twelve rows, nearly all empty. Where most cells of a table are empty
+    and the page has real rules around the same area, the tables those rules
+    form are used in its place.
+    """
+
+    def is_mostly_empty(table: Any) -> bool:
+        cells = [cell for row in table.extract() for cell in row]
+        return sum(1 for cell in cells if not (cell or "").strip()) >= 0.5 * len(cells)
+
+    def is_around(outer: Any, inner: Any) -> bool:
+        # Most of the area, not the same edges: a background can stick out.
+        left, top, right, bottom = inner.bbox
+        width = min(right, outer.bbox[2]) - max(left, outer.bbox[0])
+        height = min(bottom, outer.bbox[3]) - max(top, outer.bbox[1])
+        if width <= 0 or height <= 0:
+            return False
+        common = width * height
+        # Both ways: the large table around a small one is not its replacement.
+        return common >= 0.8 * (right - left) * (bottom - top) and common >= 0.8 * (
+            outer.bbox[2] - outer.bbox[0]
+        ) * (outer.bbox[3] - outer.bbox[1])
+
+    if not any(_is_background(rect) for rect in page.rects):
+        return tables
+    suspects = [table for table in tables if is_mostly_empty(table)]
+    if not suspects:
+        return tables
+    ruled = page.filter(lambda obj: not _is_background(obj)).find_tables()
+    kept = []
+    for table in tables:
+        if any(table is suspect for suspect in suspects):
+            kept += [own for own in ruled if is_around(own, table)] or [table]
+        else:
+            kept.append(table)
+    return kept
+
+
 def _extract_page_with_line_tables(page: Any) -> str | None:
     """
     Extracts a page's content preferring pdfplumber's own line/rect-based
@@ -3144,7 +3206,7 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
     at all, and this must not affect them.
     """
     try:
-        tables = page.find_tables()
+        tables = _tables_from_rules(page, page.find_tables())
     except Exception:
         return None
     grids = _find_rule_segment_grids(page)
@@ -4096,7 +4158,8 @@ def _mark_paragraphs(chunk: str, starts: list[str]) -> str:
     for line in chunk.split("\n"):
         text = line.strip()
         key = "".join(sorted(ch for ch in text if ch.isalnum()))
-        if text and wanted.get(key) and out and out[-1].strip():
+        # An empty line inside a table would end it.
+        if text and wanted.get(key) and out and out[-1].strip() and text[0] != "|":
             wanted[key] -= 1
             out.append("")
         out.append(line)

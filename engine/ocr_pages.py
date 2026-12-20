@@ -12,6 +12,8 @@ faults of real books are visible only there or in the line boxes:
    by row. `_column_text` writes them column after column.
 3. An ornament between paragraphs read as a heading such as "80".
 
+Tables drawn with rules are put together again from their cells (ocr_tables.py).
+
 Confidence says nothing about text that was never seen. Where the scan has a
 hidden text layer, `read_pdf` also compares each page with it (second_reading.py)
 and reads a page that lost text again.
@@ -20,6 +22,7 @@ and reads a page that lost text again.
 import re
 import statistics
 
+import ocr_tables
 import second_reading
 
 # Mean line confidence: 0.81 or more on every correctly read text page of the
@@ -58,25 +61,39 @@ def _turned(gray, quarter_turns: int):
     return np.ascontiguousarray(np.rot90(gray, -quarter_turns))
 
 
+_recorder: ocr_tables.Recorder | None = None
+
+
+def _read(ocr, gray, *options):
+    """(page, the tables Indra wrote in it)."""
+    if _recorder is None:
+        return ocr(gray, *options), []
+    _recorder.tables = []
+    return ocr(gray, *options), _recorder.tables
+
+
 def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
     """(Markdown, doubtful) of one page image, read the right way round, or
     turned by `turn` quarter turns when that is given."""
     if turn is not None:
-        page = ocr(_turned(gray, turn), False)
+        page, tables = _read(ocr, _turned(gray, turn), False)
     else:
-        page = ocr(gray)
+        page, tables = _read(ocr, gray)
         turn = (page.rotation // 90) % 4
         if len(page.lines) >= _MIN_LINES and mean_confidence(page) < _RETRY_BELOW:
-            best, best_turn, score = page, turn, _TURN_GAIN * _sure_letters(page)
+            best, best_turn, score = (page, tables), turn, _TURN_GAIN * _sure_letters(page)
             for other in range(4):
                 if other == turn:
                     continue
-                candidate = ocr(_turned(gray, other), False)
-                if _sure_letters(candidate) > score:
-                    best, best_turn, score = candidate, other, _sure_letters(candidate)
-            page, turn = best, best_turn
+                candidate = _read(ocr, _turned(gray, other), False)
+                if _sure_letters(candidate[0]) > score:
+                    best, best_turn, score = candidate, other, _sure_letters(candidate[0])
+            (page, tables), turn = best, best_turn
 
-    markdown = _drop_ornament_headings(page.markdown or "", page.lines)
+    markdown = page.markdown or ""
+    if tables:
+        markdown = ocr_tables.rebuild(_turned(gray, turn), page, tables, markdown)
+    markdown = _drop_ornament_headings(markdown, page.lines)
     if "<table>" in markdown:
         markdown = _untangle_columns(ocr, _turned(gray, turn), page, markdown)
     if turn:
@@ -256,6 +273,11 @@ def read_pdf(converter, path: str) -> tuple[list[str], list[int], list[str]]:
     fails comes back empty and doubtful; it does not end the document."""
     import pypdfium2
     from indra_ocr.document import _render
+
+    global _recorder
+    if _recorder is None:
+        _recorder = ocr_tables.Recorder()
+        _recorder.install()
 
     def image(index: int):
         page = document[index]

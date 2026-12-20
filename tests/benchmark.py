@@ -22,6 +22,7 @@ Each book is compared with the words stored in the PDF itself:
           Falls when columns or table cells are mixed up.
   unread  headings marked as unreadable
   sparse  table rows that are almost empty
+  images  whether the text was read from page images, not taken from the file
   review  whether the app would put the file in "Needs review"
 A "-" means that the PDF's stored words cannot be used (wrong font tables).
 Exit code 1 when a book got worse.
@@ -98,6 +99,7 @@ def measure(book: Path) -> dict:
         "order": order,
         "unread": markdown.count(convert_driver._UNREADABLE_HEADING),
         "sparse": len(convert_driver._mostly_empty_table_rows(markdown)),
+        "images": any("offline text recognition" in w for w in result["warnings"]),
         "review": result["needs_confirmation"],
         "seconds": round(time.time() - start),
     }
@@ -117,8 +119,9 @@ def worse(now: dict, before: dict) -> list[str]:
         # A number that can no longer be measured is a loss, not a pass.
         if new is None or (old - new if name == "order" else new - old) > allowed:
             out.append(name)
-    if now["review"] and not before.get("review"):
-        out.append("review")
+    for name in ("images", "review"):
+        if now.get(name) and before.get(name) is False:
+            out.append(name)
     return out
 
 
@@ -133,7 +136,7 @@ def main() -> int:
         print(f"no books in {BOOKS}", file=sys.stderr)
         return 2
     baseline = json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else {}
-    columns = ("lost", "order", "unread", "sparse", "review", "seconds")
+    columns = ("lost", "order", "unread", "sparse", "images", "review", "seconds")
     print(f"{'book':<48}" + "".join(f"{c:>16}" for c in columns))
     regressed = False
     for book in books:
