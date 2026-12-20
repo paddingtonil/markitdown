@@ -69,6 +69,38 @@ out = ot.rebuild(page, NS(lines=[NS(box=b, text=t) for b, t in apart]),
                    [t for _, t in apart])], "<table>X</table>")
 check("columns without a visible rule are left to Indra", out == "<table>X</table>", out)
 
+# A table drawn inside a cell follows the outer one.
+nested = np.full((600, 800), 255, np.uint8)
+for y in (20, 60, 460, 560):
+    nested[y : y + 2, 20:762] = 0
+for x in (20, 660, 760):
+    nested[20:562, x : x + 2] = 0
+for y in (120, 160, 200, 240):
+    nested[y : y + 2, 200:602] = 0
+for x in (200, 330, 460, 600):
+    nested[120:242, x : x + 2] = 0
+inside = [
+    ([690, 30, 740, 50], "פריט"), ([400, 30, 500, 50], "תשובה"), ([700, 70, 720, 90], "22"),
+    ([520, 70, 650, 90], "התשובות הנכונות:"), ([500, 130, 590, 150], "שם הצמח"),
+    ([370, 130, 430, 150], "שורש"), ([240, 130, 300, 150], "עלים"), ([520, 170, 590, 190], "צנונית"),
+    ([385, 170, 405, 190], "区"), ([530, 210, 590, 230], "כרוב"), ([255, 210, 275, 230], "X"),
+    ([420, 270, 650, 290], "3 = חמש תשובות נכונות"), ([700, 470, 720, 490], "23"),
+    ([560, 470, 650, 490], "זימים"),
+]
+out = cd._indra_tables_to_markdown(
+    ot.rebuild(nested, NS(lines=[NS(box=b, text=t) for b, t in inside]),
+               [("<table>X</table>", [[800 - b[2], b[1], 800 - b[0], b[3]] for b, _ in inside],
+                 [t for _, t in inside])], "<table>X</table>"))
+check("the outer cell names its inner table",
+      "| 22 | התשובות הנכונות:<br>[טבלה פנימית 1]<br>3 = חמש תשובות נכונות |" in out, out)
+check("the inner table follows with its own columns",
+      "| 23 | זימים |\n\n[טבלה פנימית 1]\n\n| שם הצמח | שורש | עלים |" in out, out)
+crowded = np.full((400, 500), 255, np.uint8)
+for a, b, c, d in ((20, 20, 480, 380), (40, 40, 460, 360)):
+    crowded[b:d, a : a + 2] = crowded[b:d, c - 2 : c] = crowded[b : b + 2, a:c] = crowded[d - 2 : d, a:c] = 0
+check("a cell filled by an inner table is still a cell", len(ot.find_cells(crowded, 20)) == 2)
+check("ticks stand in their columns", "| צנונית | X |  |\n| כרוב |  | X |" in out, out)
+
 
 # --- text layer: the background behind a line is not a rule ---
 def rect(x0, top, x1, bottom, color=(0, 0, 0)):

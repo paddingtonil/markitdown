@@ -5,7 +5,8 @@ Indra builds a table from its text lines alone: every line of text becomes a
 table row, so a cell of twenty lines became twenty rows with one filled cell.
 The rules drawn on the page say where the cells are. This module finds them in
 the page image and puts each line of text into the closed cell it stands in.
-A table without closed cells keeps Indra's own reading.
+A table without closed cells keeps Indra's own reading. A table drawn inside a
+cell, which Markdown cannot hold, follows the outer table; its cell names it.
 """
 
 import html
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 
 _HEBREW = re.compile(r"[א-ת]")
 _LETTER = re.compile(r"[^\W\d_]")
+# A ticked box, as Indra reads it.
+_TICKED = re.compile(r"^[区☒⊠]$")
 _BULLET = re.compile(r"^\s*[•●▪◦]")
 # Indra's table is replaced when at least this share of its lines is in cells.
 _MIN_INSIDE = 0.8
@@ -85,15 +88,21 @@ def find_cells(gray, line_height: float) -> list[Cell]:
         np.ones((3, 3), np.uint8),
     )
     _, frame_of = cv2.connectedComponents(mask, connectivity=8)
-    count, _, stats, _ = cv2.connectedComponentsWithStats(1 - mask, connectivity=4)
+    count, region_of, stats, _ = cv2.connectedComponentsWithStats(1 - mask, connectivity=4)
     page_height, page_width = gray.shape[:2]
     cells = []
     for index in range(1, count):
         x, y, width, height, area = (int(v) for v in stats[index])
-        if width < line_height or height < 0.6 * line_height or area < 0.5 * width * height:
+        if width < line_height or height < 0.6 * line_height:
             continue
         if x == 0 or y == 0 or x + width == page_width or y + height == page_height:
             continue  # the page around the tables
+        if area < 0.5 * width * height:
+            # Not a rectangle, or a cell mostly covered by a table drawn inside it.
+            region = (region_of[y : y + height, x : x + width] == index).astype(np.uint8)
+            outlines, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if sum(cv2.contourArea(line) for line in outlines) < 0.8 * width * height:
+                continue
         frame = int(frame_of[y + height // 2, x - 1]) or int(frame_of[y - 1, x + width // 2])
         if frame:
             cells.append(Cell(x, y, x + width, y + height, frame))
@@ -159,7 +168,7 @@ def _table(cells: list[Cell], content: dict[int, list], rtl: bool, line_height: 
         cell = cells[index]
         row = _nearest(tops, cell.y0)
         column = _nearest(starts, -cell.x1 if rtl else cell.x0)
-        text = cell_text(cell, items, rtl)
+        text = _TICKED.sub("X", cell_text(cell, items, rtl))
         last = _nearest(ends, -cell.x0 if rtl else cell.x1)
         if row == 0 and column == 0 and last == len(ends) - 1 and len(tops) > 2:
             title = text.replace("<br>", " ")  # one cell over the whole table
@@ -250,8 +259,8 @@ def rebuild(gray, page, tables: list[tuple[str, list, list[str]]], markdown: str
     rtl = len(_HEBREW.findall(everything)) > 0.5 * len(_LETTER.findall(everything))
 
     def cells_at(x: float, y: float) -> list[tuple[float, int, int]]:
-        """(area, frame, index); the largest is meant: a table drawn inside a
-        cell belongs to that cell."""
+        """(area, frame, index) of the cells around a point: more than one
+        where a table is drawn inside a cell."""
         return [
             (own[i].area, frame, i)
             for frame, own in frames.items()
@@ -259,31 +268,40 @@ def rebuild(gray, page, tables: list[tuple[str, list, list[str]]], markdown: str
             if own[i].contains(x, y)
         ]
 
+    # Inner frame -> the frame and cell it is drawn in.
+    parent: dict[int, tuple[int, int]] = {}
+    for frame, own in frames.items():
+        around = [
+            found
+            for found in cells_at((own[0].x0 + own[0].x1) / 2, (own[0].y0 + own[0].y1) / 2)
+            if found[1] != frame and found[0] > own[0].area
+        ]
+        if around:
+            parent[frame] = min(around)[1:]
+
     content: dict[int, dict[int, list]] = {}
     first_seen: dict[int, int] = {}
     outside: dict[int, list[str]] = {}
     for number, (_, boxes, texts) in enumerate(tables):
-        placed, left_over, plain = [], [], []
+        placed, left_over = [], []
         for box, text in zip(_on_page(boxes, page.lines, gray.shape[1]), texts):
             if not text.strip():
                 continue
             x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
             found = cells_at(x, y)
             if found:
-                cell = frames[max(found)[1]][max(found)[2]]
+                cell = frames[min(found)[1]][min(found)[2]]
                 if box[0] < cell.x0 - line_height or box[2] > cell.x1 + line_height:
                     # Read across a rule: it belongs where it begins.
                     start = box[2] - tolerance if rtl else box[0] + tolerance
                     found = cells_at(start, y) or found
             if found:
-                placed.append((*max(found)[1:], box, text))
-                if len(found) == 1:  # not in a table drawn inside the cell
-                    plain.append(placed[-1])
+                placed.append((*min(found)[1:], box, text))
             else:
                 left_over.append(text)
         if not placed or len(placed) < _MIN_INSIDE * (len(placed) + len(left_over)):
             continue
-        if _rule_missed(plain, line_height):
+        if _rule_missed(placed, line_height):
             continue
         outside[number] = left_over
         for frame, index, box, text in placed:
@@ -297,11 +315,33 @@ def rebuild(gray, page, tables: list[tuple[str, list, list[str]]], markdown: str
             -max(c.x1 for c in own) if rtl else min(c.x0 for c in own),
         )
 
+    inner = sorted((f for f in content if f in parent and parent[f][0] in content), key=position)
+    names = {
+        frame: f"טבלה פנימית {n}" if rtl else f"Inner table {n}"
+        for n, frame in enumerate(inner, start=1)
+    }
+    for frame in inner:
+        outer, index = parent[frame]
+        cell = frames[outer][index]
+        middle = statistics.mean((min(c.y0 for c in frames[frame]), max(c.y1 for c in frames[frame])))
+        left = cell.x1 - 4 * line_height if rtl else cell.x0
+        box = [left, middle - line_height / 2, left + 4 * line_height, middle + line_height / 2]
+        content[outer].setdefault(index, []).append((box, f"[{names[frame]}]"))
+
+    def written(frame: int) -> list[str]:
+        """The table, then those drawn inside its cells."""
+        out = [f"[{names[frame]}]"] if frame in names else []
+        out.append(_table(frames[frame], content[frame], rtl, line_height))
+        for other in inner:
+            if parent[other][0] == frame:
+                out += written(other)
+        return out
+
     for number, left_over in outside.items():
         parts = [text.strip() for text in left_over]
-        parts += [
-            _table(frames[frame], content[frame], rtl, line_height)
-            for frame in sorted((f for f in content if first_seen[f] == number), key=position)
-        ]
+        for frame in sorted(
+            (f for f in content if f not in names and first_seen[f] == number), key=position
+        ):
+            parts += written(frame)
         markdown = markdown.replace(tables[number][0], "\n\n".join(parts), 1)
     return re.sub(r"\n{3,}", "\n\n", markdown).strip()
