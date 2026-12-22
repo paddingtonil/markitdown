@@ -2993,6 +2993,15 @@ def main() -> int:
             # the stderr message `_run_markitdown` prints if it also fails.
             text = None
 
+    xml_warnings: list[str] = []
+    if path.lower().endswith(".xml"):
+        import xml_text
+
+        converted = xml_text.convert(path)
+        if converted is not None:
+            text, xml_warnings = converted
+            route.append("xml")
+
     if text is None:
         text = _run_markitdown(path)
         if text is None:
@@ -3021,6 +3030,10 @@ def main() -> int:
         pdfium_recovered.update(recovered)
 
     warnings, needs_confirmation = _validate(text, ocr_derived=ocr_derived)
+    if xml_warnings:
+        # Backwards text that was turned around: its line order is a guess.
+        warnings = xml_warnings + warnings
+        needs_confirmation = True
     quality_model: tuple[Counter, int] | None = None
     sampled_fonts = False
 

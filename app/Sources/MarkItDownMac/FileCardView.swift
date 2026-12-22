@@ -128,7 +128,7 @@ struct FileCardView: View {
                 .truncationMode(.middle)
 
             if !file.helpers.isEmpty {
-                Text("Checked against: " + file.helpers.map(\.lastPathComponent).joined(separator: ", "))
+                Text("Helper files: " + file.helpers.map(\.lastPathComponent).joined(separator: ", "))
                     .font(.system(size: 11))
                     .foregroundStyle(DS.Color.neutral700)
                     .lineLimit(2)

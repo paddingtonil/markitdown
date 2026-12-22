@@ -97,7 +97,7 @@ struct EmptyStateView: View {
 /// intentionally simple per the design spec — this isn't the focus.
 private struct SupportedFormatsPopover: View {
     private let formats: [String] = [
-        "Plain text, Markdown, HTML, CSV, JSON, RSS/Atom feeds",
+        "Plain text, Markdown, HTML, XML, CSV, JSON, RSS/Atom feeds",
         "Jupyter notebooks (.ipynb), EPUB, ZIP archives",
         "PDF (.pdf), with its .txt, .html or .xml versions to check against",
         "Word (.docx), PowerPoint (.pptx), Excel (.xlsx, .xls)",

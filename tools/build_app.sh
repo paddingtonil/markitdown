@@ -59,12 +59,15 @@ cp "$BUILT_EXECUTABLE" "$MACOS_DIR/$EXECUTABLE_NAME"
 
 # Copy the python runtime (dereference symlinks so the bundle is self
 # contained) and the driver script into Resources.
-cp -RL "$BUILD_DIR/python-runtime" "$RESOURCES_DIR/python-runtime"
+# -p keeps the file dates: Python takes a bytecode cache for stale when its
+# source has another date, and then recompiles it at every launch.
+cp -RLp "$BUILD_DIR/python-runtime" "$RESOURCES_DIR/python-runtime"
 cp "$PROJECT_ROOT/engine/convert_driver.py" "$RESOURCES_DIR/convert_driver.py"
 cp "$PROJECT_ROOT/engine/web_import.py" "$RESOURCES_DIR/web_import.py"
 cp "$PROJECT_ROOT/engine/diagnostics.py" "$RESOURCES_DIR/diagnostics.py"
 cp "$PROJECT_ROOT/engine/completeness.py" "$RESOURCES_DIR/completeness.py"
 cp "$PROJECT_ROOT/engine/helper_files.py" "$RESOURCES_DIR/helper_files.py"
+cp "$PROJECT_ROOT/engine/xml_text.py" "$RESOURCES_DIR/xml_text.py"
 cp "$PROJECT_ROOT/engine/reading_order.py" "$RESOURCES_DIR/reading_order.py"
 cp "$PROJECT_ROOT/engine/font_learning.py" "$RESOURCES_DIR/font_learning.py"
 cp "$PROJECT_ROOT/engine/pdf_extras.py" "$RESOURCES_DIR/pdf_extras.py"
@@ -136,6 +139,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# The app runs Python with -B, so nothing is ever written into the signed bundle.
+# Compile here whatever has no fresh cache yet. Some packages ship files that are
+# templates or tests of bad syntax; those cannot be compiled and are never imported.
+"$RESOURCES_DIR/python-runtime/bin/python3" -m compileall -q -j 0 \
+    "$RESOURCES_DIR/python-runtime/lib" >/dev/null 2>&1 || true
+"$RESOURCES_DIR/python-runtime/bin/python3" -m compileall -q -l "$RESOURCES_DIR"
 
 echo "== 4/4: ad-hoc codesign =="
 codesign --force --deep -s - "$APP_DIR"

@@ -149,7 +149,14 @@ def _html_units(path: str) -> list[str]:
     return [soup.get_text(" ")]
 
 
+def _xml_units(path: str) -> list[str]:
+    import xml_text
+
+    return [xml_text.source_text(path)]
+
+
 _READERS = {
+    ".xml": ("document", _xml_units),
     ".pdf": ("page", _pdf_units),
     ".pptx": ("slide", _pptx_units),
     ".docx": ("document", _docx_units),

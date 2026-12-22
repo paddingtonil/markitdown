@@ -75,6 +75,10 @@ final class ConversionService {
     /// queued behind it (conversions run one at a time).
     static let conversionTimeout: TimeInterval = 30 * 60
 
+    /// `-B`: Python must not write its bytecode caches, which land inside the
+    /// signed app and break its signature. The build ships them ready-made.
+    private static let pythonOptions = ["-B"]
+
     init() throws {
         let (python, driver) = try Self.locateRuntime()
         self.pythonPath = python
@@ -144,7 +148,7 @@ final class ConversionService {
         try markdown.write(to: markdownFile, atomically: true, encoding: .utf8)
         let process = Process()
         process.executableURL = pythonPath
-        process.arguments = [driverPath.path, "--export-images", fileURL.path, folder.path, markdownFile.path]
+        process.arguments = Self.pythonOptions + [driverPath.path, "--export-images", fileURL.path, folder.path, markdownFile.path]
         let stdout = Pipe()
         let stderr = Pipe()
         process.standardOutput = stdout
@@ -191,7 +195,7 @@ final class ConversionService {
         return try await withTaskCancellationHandler {
           try await withCheckedThrowingContinuation { continuation in
             process.executableURL = pythonPath
-            process.arguments = [driverPath.path, fileURL.path]
+            process.arguments = Self.pythonOptions + [driverPath.path, fileURL.path]
                 + (helpers.isEmpty ? [] : ["--helpers"] + helpers.map(\.path))
             // The local problem log is on unless the user turned it off in Settings.
             if UserDefaults.standard.object(forKey: "diagnosticsEnabled") as? Bool == false {
@@ -399,7 +403,7 @@ extension ConversionService {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 process.executableURL = pythonPath
-                process.arguments = arguments
+                process.arguments = Self.pythonOptions + arguments
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()

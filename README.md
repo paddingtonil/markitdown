@@ -105,6 +105,7 @@ Every package in the runtime is pinned to the version in `tools/runtime-constrai
 
 Backed by the extras installed into the bundled runtime (`pptx, docx, xlsx, xls, pdf, outlook`), plus markitdown's always-on converters:
 
+- XML (`engine/xml_text.py`): a file with paragraphs, headings or tables becomes Markdown without its tags, and Hebrew stored backwards is turned around with a warning; a data file is kept as a code block
 - Plain text, Markdown, HTML, CSV, JSON, RSS/Atom feeds, Jupyter notebooks (`.ipynb`), EPUB, ZIP (converts each contained file)
 - PDF (`.pdf`), alone or with helper files: `.txt`, `.html` or `.xml` versions of the same PDF made by another program. See "Helper files" under Post-conversion validation.
 - Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`, `.xls`)

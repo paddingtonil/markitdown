@@ -50,6 +50,7 @@ _KINDS = [
     ("scan_not_text", r"no text layer \(it is a scan\)"),
     ("layout_defect", r"layout of the text is not clean"),
     ("reading_order", r"reading order may be wrong|order of the text could not be checked"),
+    ("backwards_xml", r"Hebrew in this file was stored backwards"),
     ("helper_file", r"[Tt]he helper files? "),
     ("damaged_first_pass", r"first conversion of this file looked damaged"),
     ("read_by_ocr", r"read from its image with offline"),
