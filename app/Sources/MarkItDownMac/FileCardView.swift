@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// A single card in the file stream. Renders one of four visual states
 /// (converted/collapsed, converted/expanded, converting, failed) depending
@@ -88,6 +89,12 @@ struct FileCardView: View {
                 Button("Use Anyway") { viewModel.acceptReview(file) }
                 Button("Retry") { viewModel.retry(file) }
             }
+            if HelperFiles.isPDF(file.url) {
+                Button("Add helper files (txt, html, xml)…") { chooseHelpers() }
+                if !file.helpers.isEmpty {
+                    Button("Convert helper files separately") { viewModel.separateHelpers(file) }
+                }
+            }
             Button("Remove", role: .destructive) { viewModel.remove(file) }
         }
     }
@@ -119,6 +126,14 @@ struct FileCardView: View {
                 .foregroundStyle(DS.Color.text)
                 .lineLimit(1)
                 .truncationMode(.middle)
+
+            if !file.helpers.isEmpty {
+                Text("Checked against: " + file.helpers.map(\.lastPathComponent).joined(separator: ", "))
+                    .font(.system(size: 11))
+                    .foregroundStyle(DS.Color.neutral700)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
 
             switch file.status {
             case .pending:
@@ -200,6 +215,19 @@ struct FileCardView: View {
             .foregroundStyle(color)
             .textSelection(.enabled)
             .help(warnings.joined(separator: "\n\n"))
+        }
+    }
+
+    /// For helper files whose name does not show which PDF they belong to.
+    private func chooseHelpers() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.plainText, .html, .xml]
+        panel.prompt = "Add"
+        panel.message = "Choose text, HTML or XML versions of this PDF"
+        if panel.runModal() == .OK {
+            viewModel.addHelpers(panel.urls.filter(HelperFiles.isHelper), to: file.id)
         }
     }
 

@@ -23,10 +23,13 @@ struct DroppedFile: Identifiable, Equatable {
     var completeness: String?
     /// Content pictures of a PDF that can be saved beside the Markdown (see `ConversionOutput.imageCount`).
     var imageCount: Int?
+    /// Other versions of this PDF (txt, html, xml) to compare the result with.
+    var helpers: [URL]
 
-    init(url: URL, status: Status = .pending) {
+    init(url: URL, status: Status = .pending, helpers: [URL] = []) {
         self.id = UUID()
         self.url = url
+        self.helpers = helpers
         self.status = status
     }
 

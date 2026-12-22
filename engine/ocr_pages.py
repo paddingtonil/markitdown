@@ -25,11 +25,15 @@ import statistics
 import ocr_tables
 import second_reading
 
-# Mean line confidence: 0.81 or more on every correctly read text page of the
-# book this was measured on, 0.29 and 0.64 on the two read the wrong way round.
+# Character-weighted line confidence: 0.81 or more on every correctly read
+# dense text page of the book this was measured on, 0.29 and 0.64 on the two
+# read the wrong way round. Sparse pages need a stricter threshold: a title,
+# short form or small table can be badly read without ever reaching 20 lines.
 _RETRY_BELOW = 0.75
 _DOUBTFUL_BELOW = 0.7
-_MIN_LINES = 20
+_SPARSE_RETRY_BELOW = 0.85
+_SPARSE_DOUBTFUL_BELOW = 0.8
+_DENSE_PAGE_LINES = 20
 _SURE_LINE = 0.85
 # Another rotation has to read clearly more than the one Indra chose.
 _TURN_GAIN = 1.5
@@ -41,12 +45,37 @@ _TABLE = re.compile(r"<table>.*?</table>", re.DOTALL)
 
 
 def mean_confidence(page) -> float:
-    return statistics.fmean(line.conf for line in page.lines) if page.lines else 1.0
+    """Line confidence weighted by how much text the line contributes.
+
+    An unweighted mean lets several short, confidently-read labels hide one
+    long paragraph that OCR read badly. Empty lines get weight one so a page
+    made mostly of failed detections still scores poorly.
+    """
+    if not page.lines:
+        return 1.0
+    weights = [max(1, len(line.text.strip())) for line in page.lines]
+    weighted = sum(
+        line.conf * weight for line, weight in zip(page.lines, weights)
+    )
+    return weighted / sum(weights)
+
+
+def _confidence_threshold(page, dense: float, sparse: float) -> float:
+    return dense if len(page.lines) >= _DENSE_PAGE_LINES else sparse
+
+
+def should_retry(page) -> bool:
+    """Whether trying the other page rotations is worth the OCR cost."""
+    return bool(page.lines) and mean_confidence(page) < _confidence_threshold(
+        page, _RETRY_BELOW, _SPARSE_RETRY_BELOW
+    )
 
 
 def is_doubtful(page) -> bool:
-    """True for a page with many lines most of which could not be read."""
-    return len(page.lines) >= _MIN_LINES and mean_confidence(page) < _DOUBTFUL_BELOW
+    """True when detected text was read with unacceptably low confidence."""
+    return bool(page.lines) and mean_confidence(page) < _confidence_threshold(
+        page, _DOUBTFUL_BELOW, _SPARSE_DOUBTFUL_BELOW
+    )
 
 
 def _sure_letters(page) -> int:
@@ -80,7 +109,7 @@ def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
     else:
         page, tables = _read(ocr, gray)
         turn = (page.rotation // 90) % 4
-        if len(page.lines) >= _MIN_LINES and mean_confidence(page) < _RETRY_BELOW:
+        if should_retry(page):
             best, best_turn, score = (page, tables), turn, _TURN_GAIN * _sure_letters(page)
             for other in range(4):
                 if other == turn:
@@ -267,7 +296,9 @@ def _column_text(ocr, gray, lines, bbox) -> str | None:
     return "\n\n".join(out)
 
 
-def read_pdf(converter, path: str) -> tuple[list[str], list[int], list[str]]:
+def read_pdf(
+    converter, path: str, page_numbers: list[int] | None = None
+) -> tuple[list[str], list[int], list[str]]:
     """(Markdown per page, numbers of the doubtful pages, hidden text per page)
     of a PDF. The hidden text is [] when there is none to be trusted. A page that
     fails comes back empty and doubtful; it does not end the document."""
@@ -287,8 +318,13 @@ def read_pdf(converter, path: str) -> tuple[list[str], list[int], list[str]]:
     layers: list[str] = []
     doubtful: set[int] = set()
     document = pypdfium2.PdfDocument(path)
+    selected = (
+        [number - 1 for number in page_numbers if 1 <= number <= len(document)]
+        if page_numbers is not None
+        else list(range(len(document)))
+    )
     try:
-        for index in range(len(document)):
+        for index in selected:
             try:
                 layers.append(document[index].get_textpage().get_text_range())
             except Exception:
@@ -300,6 +336,11 @@ def read_pdf(converter, path: str) -> tuple[list[str], list[int], list[str]]:
             pages.append(markdown)
             if unsure:
                 doubtful.add(index + 1)
+        # A sample is not a page-aligned second reading of the whole PDF.
+        # Its hidden text is returned for display-font repair, but the
+        # full-document lost-page retry below must not index it by PDF page.
+        if page_numbers is not None:
+            return pages, sorted(doubtful), layers
         if not second_reading.is_trusted(layers, pages):
             return pages, sorted(doubtful), []
         _reread_lost_pages(converter.ocr, image, pages, layers, doubtful)

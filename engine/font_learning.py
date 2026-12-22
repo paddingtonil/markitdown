@@ -225,7 +225,7 @@ def _hebrew(char) -> bool:
     return isinstance(char, str) and len(char) == 1 and "א" <= char <= "ת"
 
 
-def extract_font_tokens(path: str):
+def extract_font_tokens(path: str, page_numbers: list[int] | None = None):
     """
     Walks the PDF's text lines with pdfminer and returns, per font, the words
     as glyph-code tuples. pdfminer is made to hand back the glyph code itself
@@ -274,7 +274,12 @@ def extract_font_tokens(path: str):
     for cls in classes:
         cls.to_unichr = make_to_unichr(saved[cls])
     try:
-        for page in extract_pages(path, laparams=LAParams()):
+        selected = (
+            {number - 1 for number in page_numbers if number >= 1}
+            if page_numbers is not None
+            else None
+        )
+        for page in extract_pages(path, page_numbers=selected, laparams=LAParams()):
             for line in text_lines(page):
                 numbers = []
                 for item in line:
@@ -363,7 +368,9 @@ def extract_font_tokens(path: str):
     }
 
 
-def learn(path: str, ocr_texts) -> dict[str, dict]:
+def learn(
+    path: str, ocr_texts, page_numbers: list[int] | None = None
+) -> dict[str, dict]:
     """
     Learned tables for the fonts of `path` whose shipped table fails and whose
     learned one decodes the document's words back into what OCR read. Returns
@@ -373,7 +380,7 @@ def learn(path: str, ocr_texts) -> dict[str, dict]:
     if not vocab.counts:
         return {}
     learned: dict[str, dict] = {}
-    for key, font in extract_font_tokens(path).items():
+    for key, font in extract_font_tokens(path, page_numbers=page_numbers).items():
         tokens: Counter = font["tokens"]
         original = font["original"]
         weight = sum(tokens.values())

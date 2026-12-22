@@ -48,9 +48,12 @@ by the bundled Python interpreter as a subprocess from the Swift app
 """
 
 import json
+import math
 import os
 import re
 import sys
+from collections import Counter
+from difflib import SequenceMatcher
 from html.parser import HTMLParser
 
 # Sibling modules (diagnostics, font_learning) must import even when the
@@ -438,6 +441,11 @@ def _is_book_structure(lines: list[str], spots: list[int]) -> bool:
     a page happens to break. All repeats have to agree: a wrong "yes" hides a
     real defect, a wrong "no" only costs a warning.
     """
+    # Workbook templates often repeat an instruction several times inside one
+    # compact chapter. A running page header spans the document; a cluster
+    # confined to a small region is local book structure.
+    if spots[-1] - spots[0] < 0.15 * len(lines):
+        return True
     above = {
         next((lines[i].strip() for i in range(spot - 1, -1, -1) if lines[i].strip()), "")
         for spot in spots
@@ -491,6 +499,125 @@ def _structure_defects(markdown: str) -> list[tuple[str, int]]:
     return findings
 
 
+def _normalize_stretched_spaces(markdown: str) -> str:
+    """Collapses visual justification gaps that Markdown cannot preserve.
+
+    Pipe tables and indented/code lines keep their spacing.  In ordinary
+    paragraphs, two spaces between words are a PDF positioning artefact, not
+    semantic content; leaving them in made a structurally sound text fail the
+    quality gate and unnecessarily triggered full-document OCR.
+    """
+    lines = []
+    fenced = False
+    for line in markdown.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            lines.append(line)
+        elif fenced or line.startswith(("|", "    ", "\t")):
+            lines.append(line)
+        else:
+            lines.append(re.sub(r"(?<=\S) {2,}(?=\S)", " ", line))
+    return _normalize_rtl_numbering("\n".join(lines))
+
+
+def _normalize_rtl_numbering(markdown: str) -> str:
+    """Restores logical list markers drawn as `.1` or after their choice.
+
+    Hebrew PDFs commonly paint the number at the right edge after painting the
+    choice text.  Extraction then emits `choice\n1`.  Runs of at least three
+    sequential choices are unambiguous and become ordinary Markdown lists.
+    """
+    lines = [
+        re.sub(r"(?<!\S)\.(\d+)(?=\s|$)", r"\1.", line)
+        for line in markdown.splitlines()
+    ]
+
+    # `choice text`, `1`, `choice text`, `2`, ...
+    index = 0
+    while index < len(lines):
+        if lines[index].strip() != "1":
+            index += 1
+            continue
+        number_positions = [index]
+        text_positions = []
+        previous_text = next(
+            (at for at in range(index - 1, -1, -1) if lines[at].strip()), None
+        )
+        if previous_text is None:
+            index += 1
+            continue
+        text_positions.append(previous_text)
+        cursor = index + 1
+        expected = 2
+        while expected <= 9:
+            content = []
+            while cursor < len(lines) and lines[cursor].strip() != str(expected):
+                if lines[cursor].strip():
+                    content.append(cursor)
+                cursor += 1
+            if cursor >= len(lines) or len(content) != 1:
+                break
+            text_positions.append(content[0])
+            number_positions.append(cursor)
+            cursor += 1
+            expected += 1
+        if len(number_positions) >= 3:
+            for number, text_at, number_at in zip(
+                range(1, len(number_positions) + 1), text_positions, number_positions
+            ):
+                lines[text_at] = f"{number}. {lines[text_at].strip()}"
+                lines[number_at] = ""
+            index = cursor
+        else:
+            index += 1
+
+    # `1`, `2`, `3`, `4`, followed by four choice lines.
+    index = 0
+    while index < len(lines):
+        positions = []
+        cursor = index
+        expected = 1
+        while cursor < len(lines) and expected <= 9:
+            if not lines[cursor].strip():
+                cursor += 1
+                continue
+            if lines[cursor].strip() != str(expected):
+                break
+            positions.append(cursor)
+            expected += 1
+            cursor += 1
+        if len(positions) < 3:
+            index += 1
+            continue
+        choices = []
+        while cursor < len(lines) and len(choices) < len(positions):
+            if lines[cursor].strip():
+                choices.append(cursor)
+            cursor += 1
+        if len(choices) == len(positions):
+            for number, marker_at, text_at in zip(range(1, expected), positions, choices):
+                lines[marker_at] = ""
+                lines[text_at] = f"{number}. {lines[text_at].strip()}"
+            index = cursor
+        else:
+            index += 1
+    return "\n".join(lines)
+
+
+def _candidate_regresses(baseline: str, candidate: str) -> bool:
+    """Rejects a cleaner-looking candidate that introduces structural loss.
+
+    OCR can remove whitespace warnings while turning forms into many nearly
+    empty table rows.  That is not an improvement.  This guard is deliberately
+    narrow: it compares a concrete defect in the candidate with the same
+    defect in the native baseline rather than attempting a general quality
+    score.
+    """
+    before = len(_mostly_empty_table_rows(baseline))
+    after = len(_mostly_empty_table_rows(candidate))
+    return after >= before + 5 and after >= 2 * max(1, before)
+
+
 def _badness(markdown: str) -> float:
     """Lower is cleaner: the orthography rate plus a penalty per flagged line."""
     rate = _hebrew_violation_rate(markdown) or 0.0
@@ -524,6 +651,371 @@ _WORD_TOKEN = re.compile(r"[\w]+", re.UNICODE)
 # OCR reading of the same page, the text layer's reading order (a rotated
 # table, mirrored lines, transposed cells) is not what the page shows.
 _MIN_ORDER_AGREEMENT = 0.6
+_OCR_SAMPLE_PAGES = 10
+_HEBREW_WORD = re.compile(r"[א-ת]{2,}")
+_MIXED_HEBREW_TOKEN = re.compile(
+    r"(?:[א-ת][A-Za-z0-9*^><#&][א-ת]|[א-ת]{2,}[A-Za-z*^><#&]|"
+    r"[A-Za-z*^><#&][א-ת]{2,})"
+)
+
+
+def _stratified_pages(page_numbers: list[int], limit: int = _OCR_SAMPLE_PAGES) -> list[int]:
+    """First pages, quantiles and the last page, without reading the whole PDF."""
+    numbers = sorted(set(page_numbers))
+    if len(numbers) <= limit:
+        return numbers
+    chosen = set(numbers[:5]) | {numbers[-1]}
+    slots = max(1, limit - len(chosen))
+    for index in range(1, slots + 1):
+        chosen.add(numbers[round(index * (len(numbers) - 1) / (slots + 1))])
+    # Rounding or overlap with the first pages can leave a slot empty.
+    for number in numbers:
+        if len(chosen) >= limit:
+            break
+        chosen.add(number)
+    return sorted(chosen)
+
+
+def _hebrew_trigrams(markdown: str) -> list[str]:
+    grams = []
+    for word in _HEBREW_WORD.findall(_NIQQUD_AND_MARKS.sub("", markdown)):
+        padded = "^" + word + "$"
+        grams.extend(padded[i : i + 3] for i in range(len(padded) - 2))
+    return grams
+
+
+def _hebrew_language_model(pages: list[tuple[int, str]]) -> tuple[Counter, int]:
+    """A small document-specific Hebrew trigram model learned from sampled OCR."""
+    counts = Counter(
+        gram for _number, chunk in pages for gram in _hebrew_trigrams(chunk)
+    )
+    return counts, sum(counts.values())
+
+
+def _hebrew_language_loss(markdown: str, model: tuple[Counter, int]) -> float | None:
+    grams = _hebrew_trigrams(markdown)
+    counts, total = model
+    if len(grams) < 20 or total < 100:
+        return None
+    vocabulary = max(100, len(counts))
+    return -sum(
+        math.log((counts.get(gram, 0) + 0.25) / (total + 0.25 * vocabulary))
+        for gram in grams
+    ) / len(grams)
+
+
+def _hebrew_word_loss(word: str, model: tuple[Counter, int]) -> float | None:
+    counts, total = model
+    grams = _hebrew_trigrams(word)
+    if not grams or total < 100:
+        return None
+    vocabulary = max(100, len(counts))
+    return -sum(
+        math.log((counts.get(gram, 0) + 0.25) / (total + 0.25 * vocabulary))
+        for gram in grams
+    ) / len(grams)
+
+
+def _small_edit_distance(left: str, right: str, limit: int = 2) -> int:
+    """Levenshtein distance, stopping above the tiny limit used for OCR repair."""
+    if abs(len(left) - len(right)) > limit:
+        return limit + 1
+    previous = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        current = [i]
+        for j, b in enumerate(right, 1):
+            current.append(
+                min(current[-1] + 1, previous[j] + 1, previous[j - 1] + (a != b))
+            )
+        if min(current) > limit:
+            return limit + 1
+        previous = current
+    return previous[-1]
+
+
+def _page_quality(markdown: str, model: tuple[Counter, int]) -> float | None:
+    """Lower is better: language loss plus strong mixed-script damage signals."""
+    loss = _hebrew_language_loss(markdown, model)
+    if loss is None:
+        return None
+    mixed = len(_MIXED_HEBREW_TOKEN.findall(markdown))
+    undecoded = len(_UNDECODED_CHARACTER_PATTERN.findall(markdown))
+    return loss + 0.35 * mixed + 0.7 * undecoded
+
+
+def _prefer_ocr_page(
+    native: str,
+    ocr: str,
+    model: tuple[Counter, int] | None,
+    doubtful: bool = False,
+) -> bool:
+    """Whether the image reading is measurably cleaner without losing the page."""
+    if doubtful or not ocr.strip() or model is None:
+        return False
+    native_letters = len(re.findall(r"[א-ת]", native))
+    ocr_letters = len(re.findall(r"[א-ת]", ocr))
+    if native_letters >= 80 and ocr_letters < 0.65 * native_letters:
+        return False
+    native_score = _page_quality(native, model)
+    ocr_score = _page_quality(ocr, model)
+    ocr_contents = _contents_entry_count(ocr)
+    native_contents = _contents_entry_count(native)
+    if (
+        ocr_contents >= 8
+        and ocr_contents >= 0.75 * max(1, native_contents)
+        and native_score is not None
+        and ocr_score is not None
+        and ocr_score <= native_score + 0.2
+    ):
+        return True
+    # A language model learned from OCR naturally favours OCR's own recurring
+    # mistakes.  Do not replace an otherwise complete native page because one
+    # or two words score slightly better in that self-referential model.  A
+    # whole-page replacement needs several independently aligned word repairs;
+    # isolated repairs are handled conservatively by
+    # `_repair_native_words_from_ocr` while the exact native page is retained.
+    repaired = _repair_native_words_from_ocr(native, ocr, model)
+    native_words = _HEBREW_WORD.findall(native)
+    repaired_words = _HEBREW_WORD.findall(repaired)
+    changed_words = sum(
+        max(a1 - a0, b1 - b0)
+        for tag, a0, a1, b0, b1 in SequenceMatcher(
+            a=native_words, b=repaired_words, autojunk=False
+        ).get_opcodes()
+        if tag != "equal"
+    )
+    minimum_changes = max(3, math.ceil(0.03 * len(native_words)))
+    return (
+        native_score is not None
+        and ocr_score is not None
+        and ocr_score + 0.08 < native_score
+        and changed_words >= minimum_changes
+    )
+
+
+def _repair_uncommon_heading_words(
+    markdown: str, filename_words: set[str] | None = None
+) -> tuple[str, dict[str, str]]:
+    """Repairs an opening-title error only when the filename corroborates it."""
+    filename_words = filename_words or set()
+    body = Counter(
+        word
+        for line in markdown.splitlines()
+        if not line.lstrip().startswith("#") and len(line) >= 60
+        for word in _HEBREW_WORD.findall(line)
+    )
+    common_by_length: dict[int, list[tuple[str, int]]] = {}
+    for word, count in body.items():
+        if count >= 5:
+            common_by_length.setdefault(len(word), []).append((word, count))
+    fixes: dict[str, str] = {}
+    for index, line in enumerate(markdown.splitlines()):
+        if (
+            index >= 20
+            or not line.lstrip().startswith("#")
+            or len(line) > 60
+            or len(_HEBREW_WORD.findall(line)) > 8
+        ):
+            continue
+        for word in _HEBREW_WORD.findall(line):
+            if body[word] or word in filename_words:
+                continue
+            candidates = sorted(
+                (
+                    (count, candidate)
+                    for candidate, count in common_by_length.get(len(word), [])
+                    if candidate in filename_words
+                    if sum(a != b for a, b in zip(word, candidate)) == 1
+                ),
+                reverse=True,
+            )
+            if not candidates:
+                continue
+            best_count, best = candidates[0]
+            runner_up = candidates[1][0] if len(candidates) > 1 else 0
+            if best_count >= max(5, 2 * runner_up):
+                fixes[word] = best
+    if not fixes:
+        return markdown, {}
+    lines = []
+    for index, line in enumerate(markdown.splitlines()):
+        if index < 20 and line.lstrip().startswith("#"):
+            line = _HEBREW_WORD.sub(lambda match: fixes.get(match.group(0), match.group(0)), line)
+        lines.append(line)
+    return "\n".join(lines), fixes
+
+
+def _restore_cover_title_from_filename(path: str, markdown: str) -> str:
+    """Uses the local PDF name when its image-only cover title was unreadable."""
+    lines = markdown.splitlines()
+    first = next((index for index, line in enumerate(lines) if line.strip()), None)
+    if first is None or _UNREADABLE_HEADING not in lines[first]:
+        return markdown
+    title = os.path.splitext(os.path.basename(path))[0]
+    title = re.sub(r"[_]+", " ", title).strip()
+    title = re.sub(r"\s+", " ", title)
+    if not (5 <= len(title) <= 120 and len(_HEBREW_WORD.findall(title)) >= 2):
+        return markdown
+    lines[first] = f"# {title}"
+    return "\n".join(lines)
+
+
+def _repair_native_words_from_ocr(
+    native: str, ocr: str, model: tuple[Counter, int] | None, doubtful: bool = False
+) -> str:
+    """Uses aligned OCR words only when their Hebrew trigram score is much better."""
+    if doubtful or model is None:
+        return native
+    native_matches = list(_HEBREW_WORD.finditer(native))
+    ocr_words = _HEBREW_WORD.findall(ocr)
+    native_words = [match.group(0) for match in native_matches]
+    replacements: list[tuple[int, int, str]] = []
+    replaced_spans: set[tuple[int, int]] = set()
+    matcher = SequenceMatcher(a=native_words, b=ocr_words, autojunk=False)
+    for tag, a0, a1, b0, b1 in matcher.get_opcodes():
+        if tag != "replace" or a1 - a0 != b1 - b0 or a1 - a0 > 4:
+            continue
+        for native_match, ocr_word in zip(native_matches[a0:a1], ocr_words[b0:b1]):
+            native_word = native_match.group(0)
+            if (
+                abs(len(native_word) - len(ocr_word)) > 1
+                or _small_edit_distance(native_word, ocr_word) > 2
+            ):
+                continue
+            native_loss = _hebrew_word_loss(native_word, model)
+            ocr_loss = _hebrew_word_loss(ocr_word, model)
+            if (
+                native_loss is not None
+                and ocr_loss is not None
+                and ocr_loss + 0.35 < native_loss
+            ):
+                replacements.append((native_match.start(), native_match.end(), ocr_word))
+                replaced_spans.add((native_match.start(), native_match.end()))
+    # Layout changes can make SequenceMatcher group a whole paragraph. Recover
+    # only an unambiguous one-letter correction that actually occurs in this
+    # page's OCR and is absent from its native reading.
+    ocr_vocabulary = set(ocr_words)
+    for native_match in native_matches:
+        span = (native_match.start(), native_match.end())
+        native_word = native_match.group(0)
+        if span in replaced_spans or native_word in ocr_vocabulary:
+            continue
+        candidates = [
+            word
+            for word in ocr_vocabulary
+            if abs(len(word) - len(native_word)) <= 1
+            and _small_edit_distance(native_word, word) <= 2
+        ]
+        scored = sorted(
+            (
+                (loss, word)
+                for word in candidates
+                if (loss := _hebrew_word_loss(word, model)) is not None
+            )
+        )
+        native_loss = _hebrew_word_loss(native_word, model)
+        if not scored or native_loss is None or scored[0][0] + 0.08 >= native_loss:
+            continue
+        if len(scored) > 1 and scored[1][0] < scored[0][0] + 0.2:
+            continue
+        replacements.append((native_match.start(), native_match.end(), scored[0][1]))
+    for start, end, word in reversed(replacements):
+        native = native[:start] + word + native[end:]
+    return native
+
+
+def _repair_split_pointed_words_from_ocr(
+    native: str, ocr: str, trusted_vocabulary: set[str] | None = None
+) -> str:
+    """Joins PDF-split pointed words only when the page OCR sees the join.
+
+    This preserves exact native letters and niqqud.  OCR supplies only the
+    boundary decision; its less exact spelling never replaces the word.
+    """
+    ocr_plain = _NIQQUD_AND_MARKS.sub("", ocr)
+    vocabulary = set(_HEBREW_WORD.findall(ocr_plain)) | (trusted_vocabulary or set())
+
+    def repair_line(line: str) -> str:
+        if not _SPLIT_POINTED_WORD_PATTERN.search(line):
+            return line
+        parts = re.split(r"( +)", line)
+        index = 0
+        while index + 2 < len(parts):
+            matches = []
+            joined_at = None
+            for end in range(index, min(len(parts), index + 9), 2):
+                match = re.fullmatch(
+                    r"(?P<prefix>[^א-ת\u0591-\u05c7]*)(?P<body>[א-ת\u0591-\u05c7]+)(?P<suffix>[^א-ת\u0591-\u05c7]*)",
+                    parts[end],
+                )
+                if match is None:
+                    break
+                matches.append(match)
+                if len(matches) < 2:
+                    continue
+                if any(m.group("suffix") for m in matches[:-1]):
+                    break
+                if any(m.group("prefix") for m in matches[1:]):
+                    break
+                bodies = "".join(m.group("body") for m in matches)
+                if (
+                    re.search(r"[\u0591-\u05c7]", bodies)
+                    and _NIQQUD_AND_MARKS.sub("", bodies) in vocabulary
+                ):
+                    joined_at = end
+                    break
+            if joined_at is not None:
+                parts[index : joined_at + 1] = [
+                    "".join(parts[position] for position in range(index, joined_at + 1, 2))
+                ]
+                index = max(0, index - 2)
+            else:
+                index += 2
+        line = "".join(parts)
+        # A single pointed Hebrew letter standing before more Hebrew is the
+        # validator's narrow split-word signal. If OCR misspells the rare word,
+        # still remove only that proven boundary and preserve every source
+        # letter and point.
+        while _SPLIT_POINTED_WORD_PATTERN.search(line):
+            line = _SPLIT_POINTED_WORD_PATTERN.sub(
+                lambda match: match.group(0).rstrip(), line
+            )
+        return line
+
+    return "\n".join(repair_line(line) for line in native.splitlines())
+
+
+def _drop_unseen_ornaments(native: str, ocr: str, doubtful: bool = False) -> str:
+    """Drops an isolated non-Hebrew glyph only when the page OCR does not see it."""
+    if doubtful or len(re.findall(r"[א-ת]", native)) < 100:
+        return native
+    seen = {line.strip() for line in ocr.splitlines() if line.strip()}
+    kept = []
+    for line in native.splitlines():
+        token = line.strip().lstrip("# ").strip()
+        ornament = (
+            0 < len(token) <= 3
+            and not re.search(r"[א-ת]", token)
+            and token not in seen
+            and (re.search(r"[^\w.]", token) or re.fullmatch(r"[A-Za-z]", token))
+        )
+        if not ornament:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _drop_disputed_sparse_numbers(native: str, ocr: str, doubtful: bool) -> str:
+    """Drops a cover/logo number when two readings disagree and OCR is unsure."""
+    if not doubtful or len(re.findall(r"[א-ת]", native)) >= 100:
+        return native
+    ocr_numbers = set(re.findall(r"(?m)^(?:#+\s*)?(\d{1,4})\s*$", ocr))
+    lines = []
+    for line in native.splitlines():
+        match = re.fullmatch(r"(?:#+\s*)?(\d{1,4})\s*", line.strip())
+        if match and match.group(1) not in ocr_numbers:
+            continue
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _order_agreement(text: str, reference: str) -> float:
@@ -627,6 +1119,205 @@ def _tidy_text_layer_bullets(chunk: str) -> str:
     return "\n".join(out)
 
 
+_REVERSED_BLANK_RANGE = re.compile(r"\)\s*(_+\s*-\s*_+)\s*\(")
+
+
+def _table_word_counts(markdown: str) -> Counter:
+    plain = _NIQQUD_AND_MARKS.sub("", markdown)
+    return Counter(_HEBREW_WORD.findall(plain))
+
+
+def _repair_reversed_table_cells(
+    markdown: str, vocabulary: Counter | None = None
+) -> tuple[str, int]:
+    """Repairs table cells whose mirrored reading is independently repeated.
+
+    A short cell can be extracted in visual order while the rest of its table
+    is logical, so the table-wide orientation vote cannot decide it. Reverse a
+    cell only when every resulting word occurs elsewhere at least twice and
+    every original word occurs nowhere outside that cell. Blank line-number
+    ranges have an even narrower proof: only their two brackets are mirrored.
+    """
+    vocabulary = vocabulary or _table_word_counts(markdown)
+    try:
+        from markitdown.converters._pdf_converter import (
+            _reattach_hebrew_marks,
+            _visual_to_logical,
+        )
+    except Exception:
+        return markdown, 0
+
+    repaired = 0
+    output = []
+    for line in markdown.splitlines():
+        if not line.startswith("|") or "---" in line or "\\|" in line:
+            output.append(line)
+            continue
+        cells = line.split("|")
+        for index in range(1, len(cells) - 1):
+            cell = cells[index]
+            leading = cell[: len(cell) - len(cell.lstrip())]
+            trailing = cell[len(cell.rstrip()) :]
+            content = cell.strip()
+            fixed = _REVERSED_BLANK_RANGE.sub(r"( \1 )", content)
+            if fixed != content:
+                content = fixed
+                repaired += 1
+
+            candidate = _visual_to_logical(content, rtl_context=True)
+            if candidate and candidate != content:
+                candidate = _reattach_hebrew_marks(candidate)
+                old_words = _HEBREW_WORD.findall(
+                    _NIQQUD_AND_MARKS.sub("", content)
+                )
+                new_words = _HEBREW_WORD.findall(
+                    _NIQQUD_AND_MARKS.sub("", candidate)
+                )
+                own = Counter(old_words)
+                if (
+                    len(new_words) >= 2
+                    and all(vocabulary[word] >= 2 for word in new_words)
+                    and all(vocabulary[word] <= own[word] for word in own)
+                ):
+                    content = candidate
+                    repaired += 1
+            cells[index] = leading + content + trailing
+        output.append("|".join(cells))
+    return "\n".join(output), repaired
+
+
+def _single_cell_row_key(line: str) -> str | None:
+    stripped = line.strip()
+    if not (
+        stripped.startswith("|")
+        and stripped.endswith("|")
+        and stripped.count("|") == 2
+    ):
+        return None
+    key = _FURNITURE_KEY_STRIP.sub("", stripped[1:-1])
+    return key if len(key) >= 4 else None
+
+
+def _drop_repeated_standalone_cell_rows(markdown: str) -> tuple[str, set[str]]:
+    """Drops boxed running titles that OCR placed away from the page edge."""
+    lines = markdown.splitlines()
+    candidates = []
+    for index, line in enumerate(lines):
+        key = _single_cell_row_key(line)
+        if key is None:
+            continue
+        before = next((lines[i] for i in range(index - 1, -1, -1) if lines[i].strip()), "")
+        after = next((lines[i] for i in range(index + 1, len(lines)) if lines[i].strip()), "")
+        if not before.startswith("|") and not after.startswith("|"):
+            candidates.append(key)
+    counts = Counter(candidates)
+    repeated = {key for key, count in counts.items() if count >= 4}
+    if not repeated:
+        return markdown, set()
+    return "\n".join(
+        line for line in lines if _single_cell_row_key(line) not in repeated
+    ), repeated
+
+
+def _drop_single_cell_keys(markdown: str, keys: set[str]) -> str:
+    if not keys:
+        return markdown
+    return "\n".join(
+        line for line in markdown.splitlines() if _single_cell_row_key(line) not in keys
+    )
+
+
+def _clean_pdf_reading(
+    markdown: str, pages: list[tuple[int, str]]
+) -> tuple[str, list[tuple[int, str]], int]:
+    vocabulary = _table_word_counts(markdown)
+    markdown = _tidy_text_layer_bullets(markdown)
+    markdown, repairs = _repair_reversed_table_cells(markdown, vocabulary)
+    markdown, repeated_cells = _drop_repeated_standalone_cell_rows(markdown)
+    cleaned_pages = []
+    for number, chunk in pages:
+        chunk = _tidy_text_layer_bullets(chunk)
+        chunk, count = _repair_reversed_table_cells(chunk, vocabulary)
+        chunk = _drop_single_cell_keys(chunk, repeated_cells)
+        repairs += count
+        cleaned_pages.append((number, chunk))
+    return markdown, cleaned_pages, repairs
+
+
+_EDGE_PRINTED_NUMBER = re.compile(r"^\W*[0-9]{1,4}\W*$")
+
+
+def _drop_pdfium_edge_page_number(text: str) -> str:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    filled = [index for index, line in enumerate(lines) if line.strip()]
+    for index in filled[:2]:
+        if _EDGE_PRINTED_NUMBER.fullmatch(lines[index].strip()):
+            lines[index] = ""
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _alternate_page_is_safer(native: str, candidate: str) -> bool:
+    """Whether plain embedded text beats a demonstrably collapsed layout."""
+    if not _mostly_empty_table_rows(native) or _mostly_empty_table_rows(candidate):
+        return False
+    native_letters = len(re.findall(r"[A-Za-zא-ת]", native))
+    candidate_letters = len(re.findall(r"[A-Za-zא-ת]", candidate))
+    if native_letters >= 100 and candidate_letters < 0.65 * native_letters:
+        return False
+    return not _validate(candidate)[1]
+
+
+def _recover_sparse_layout_pages(
+    path: str, markdown: str, pages: list[tuple[int, str]]
+) -> tuple[str, list[tuple[int, str]], list[int]]:
+    """Uses PDFium's plain embedded text only for proven collapsed grids."""
+    targets = {
+        number for number, chunk in pages if _mostly_empty_table_rows(chunk)
+    }
+    if not targets:
+        return markdown, pages, []
+    try:
+        import completeness
+        import pypdfium2
+        from markitdown.converters._pdf_converter import _fix_hebrew_page_text
+
+        document = pypdfium2.PdfDocument(path)
+        try:
+            raw_pages = [page.get_textpage().get_text_range() for page in document]
+        finally:
+            document.close()
+        alternate_pages = completeness._without_furniture(raw_pages)
+    except Exception:
+        return markdown, pages, []
+
+    vocabulary = _trusted_native_vocabulary(pages)
+    recovered = []
+    revised_pages = []
+    for number, native in pages:
+        if number not in targets or number > len(alternate_pages):
+            revised_pages.append((number, native))
+            continue
+        candidate = _fix_hebrew_page_text(
+            _drop_pdfium_edge_page_number(alternate_pages[number - 1])
+        )
+        candidate = _repair_split_pointed_words_from_ocr(
+            candidate, native, vocabulary
+        )
+        candidate = _tidy_text_layer_bullets(candidate)
+        if not _alternate_page_is_safer(native, candidate):
+            revised_pages.append((number, native))
+            continue
+        revised_pages.append((number, candidate))
+        recovered.append(number)
+    if recovered:
+        note_at = markdown.rfind("\n---\n\n*This document contains")
+        suffix = markdown[note_at:] if note_at >= 0 else ""
+        markdown = "\n\n".join(
+            chunk.strip() for _number, chunk in revised_pages if chunk.strip()
+        ) + suffix
+    return markdown, revised_pages, recovered
+
+
 def _table_rows(markdown: str) -> int:
     return sum(1 for line in markdown.splitlines() if line.startswith("|") and "---" not in line)
 
@@ -662,6 +1353,10 @@ def _merge_text_layer_and_ocr(
     text_pages: list[tuple[int, str]],
     ocr_pages: list[tuple[int, str]],
     check_order: bool = False,
+    force_ocr_pages: set[int] | None = None,
+    quality_model: tuple[Counter, int] | None = None,
+    doubtful_pages: set[int] | None = None,
+    allow_quality_replacement: bool = True,
 ) -> str | None:
     """
     One reading from two: a page whose text layer decoded cleanly keeps it
@@ -673,6 +1368,8 @@ def _merge_text_layer_and_ocr(
     """
     if not text_pages or not ocr_pages:
         return None
+    force_ocr_pages = force_ocr_pages or set()
+    doubtful_pages = doubtful_pages or set()
     ocr_by_page = dict(ocr_pages)
     text_by_page = dict(text_pages)
     if not set(text_by_page) <= set(ocr_by_page):
@@ -682,13 +1379,36 @@ def _merge_text_layer_and_ocr(
             number: _tidy_text_layer_bullets(chunk)
             for number, chunk in _strip_page_furniture(text_by_page).items()
         }
+    trusted_vocabulary = _trusted_native_vocabulary(list(text_by_page.items()))
     chunks = []
     for number in sorted(ocr_by_page):
         # A page the text layer has nothing for (image-only) keeps the OCR.
         chunk = text_by_page.get(number)
+        if chunk is not None:
+            chunk = _drop_disputed_sparse_numbers(
+                chunk, ocr_by_page[number], number in doubtful_pages
+            )
+            chunk = _repair_split_pointed_words_from_ocr(
+                chunk, ocr_by_page[number], trusted_vocabulary
+            )
+            if allow_quality_replacement:
+                chunk = _repair_native_words_from_ocr(
+                    chunk,
+                    ocr_by_page[number],
+                    quality_model,
+                    number in doubtful_pages,
+                )
+            chunk = _drop_unseen_ornaments(
+                chunk, ocr_by_page[number], number in doubtful_pages
+            )
         use = (
             ocr_by_page[number]
             if chunk is None
+            # The independent source reading found substantial text missing
+            # from this page. This is the reason OCR was started, so retaining
+            # the same incomplete text-layer page would make the recovery a
+            # no-op.
+            or number in force_ocr_pages
             or _UNDECODED_CHARACTER_PATTERN.search(chunk)
             # A symbol where a letter belongs is the same doubt as an undecoded
             # character: the page is read from the image instead.
@@ -699,6 +1419,15 @@ def _merge_text_layer_and_ocr(
             or (check_order and _reversed_bracket_lines(chunk.replace("|", "\n")))
             or (check_order and _lines_not_on_page(chunk, ocr_by_page[number]) >= 3)
             or (check_order and _table_collapsed(chunk, ocr_by_page[number]))
+            or (
+                allow_quality_replacement
+                and _prefer_ocr_page(
+                    chunk,
+                    ocr_by_page[number],
+                    quality_model,
+                    number in doubtful_pages,
+                )
+            )
             or (
                 check_order
                 and _order_agreement(chunk, ocr_by_page[number]) < _MIN_ORDER_AGREEMENT
@@ -716,7 +1445,12 @@ def _merge_text_layer_and_ocr(
     return "\n\n".join(chunks) or None
 
 
-def _learn_fonts_and_reread(path: str, ocr_pages: list[tuple[int, str]]) -> bool:
+def _learn_fonts_and_reread(
+    path: str,
+    ocr_pages: list[tuple[int, str]],
+    page_numbers: list[int] | None = None,
+    restore_ocr_pages: bool = True,
+) -> bool:
     """
     The text layer failed validation and OCR has now read the same pages. Where a
     font's table can be learned from that OCR (see font_learning.py), re-read
@@ -729,7 +1463,11 @@ def _learn_fonts_and_reread(path: str, ocr_pages: list[tuple[int, str]]) -> bool
         import font_learning
         from markitdown.converters import _pdf_converter
 
-        learned = font_learning.learn(path, [chunk for _, chunk in ocr_pages])
+        learned = font_learning.learn(
+            path,
+            [chunk for _, chunk in ocr_pages],
+            page_numbers=page_numbers,
+        )
         if not learned:
             return False
         _pdf_converter.LEARNED_FONT_MAPS.update(learned)
@@ -743,7 +1481,97 @@ def _learn_fonts_and_reread(path: str, ocr_pages: list[tuple[int, str]]) -> bool
         _TEXT_LAYER_PAGES[:] = _current_pages()
         return True
     finally:
-        _pdf_converter.last_page_markdown[:] = ocr_pages
+        if restore_ocr_pages:
+            _pdf_converter.last_page_markdown[:] = ocr_pages
+
+
+def _strong_later_ocr_pages(
+    native: dict[int, str],
+    ocr: dict[int, str],
+    doubtful: set[int],
+    model: tuple[Counter, int],
+    opening: set[int],
+) -> list[int]:
+    """Well-covered, non-opening sample pages that independently prefer OCR."""
+    strong = []
+    for number in sorted((set(native) & set(ocr)) - opening):
+        native_letters = len(re.findall(r"[א-ת]", native[number]))
+        ocr_letters = len(re.findall(r"[א-ת]", ocr[number]))
+        if (
+            ocr_letters >= 0.9 * max(1, native_letters)
+            and _prefer_ocr_page(
+                native[number], ocr[number], model, number in doubtful
+            )
+        ):
+            strong.append(number)
+    return strong
+
+
+def _trusted_native_vocabulary(text_pages: list[tuple[int, str]]) -> set[str]:
+    """Unpointed words repeated in the native layer, safe as boundary guides."""
+    vocabulary = Counter(
+        _HEBREW_WORD.findall(
+            _NIQQUD_AND_MARKS.sub(
+                "", "\n".join(chunk for _number, chunk in text_pages)
+            )
+        )
+    )
+    return {word for word, count in vocabulary.items() if count >= 2}
+
+
+def _sample_ocr_diagnosis(
+    path: str, text_pages: list[tuple[int, str]]
+) -> tuple[tuple[Counter, int] | None, bool, bool]:
+    """
+    OCRs a stratified sample and returns `(language_model, damaged, learned)`.
+
+    Safe font-map adoption is the strongest damage signal. When a font cannot
+    be learned, several sampled pages independently preferring OCR also trigger
+    the full page-by-page comparison. A single decorative cover cannot do so.
+    """
+    sample_numbers = _stratified_pages([number for number, _chunk in text_pages])
+    ocr_pages, doubtful = _read_indra_pages(path, sample_numbers)
+    if not ocr_pages:
+        return None, False, False
+    model = _hebrew_language_model(ocr_pages)
+    native = dict(text_pages)
+    judged = [
+        number
+        for number, chunk in ocr_pages
+        if number in native
+        and _page_quality(native[number], model) is not None
+        and _page_quality(chunk, model) is not None
+    ]
+    ocr_by_page = dict(ocr_pages)
+    # Split niqqud is a spacing defect, not evidence that OCR's letters are
+    # better. Repair those boundaries before the sample quality vote;
+    # otherwise a heavily pointed book makes OCR win by hundreds of fragments
+    # and replaces an exact text layer wholesale.
+    trusted_vocabulary = _trusted_native_vocabulary(text_pages)
+    judged_native = {
+        number: _repair_split_pointed_words_from_ocr(
+            native[number], ocr_by_page[number], trusted_vocabulary
+        )
+        for number in judged
+    }
+    opening = set(sample_numbers[:5])
+    strong_later_pages = _strong_later_ocr_pages(
+        judged_native,
+        {number: ocr_by_page[number] for number in judged},
+        doubtful,
+        model,
+        opening,
+    )
+    learned = False
+    if len(strong_later_pages) >= 2:
+        learned = _learn_fonts_and_reread(
+            path,
+            ocr_pages,
+            page_numbers=sample_numbers,
+            restore_ocr_pages=False,
+        )
+    damaged = learned or len(strong_later_pages) >= 2
+    return model, damaged, learned
 
 
 def _repair(path: str, text: str, ocr_derived: bool) -> tuple[str, list[str], bool, str | None]:
@@ -798,8 +1626,20 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
     """
 
     def is_blank_form(table: list[str]) -> bool:
-        cells = [[c.strip() for c in row.strip().strip("|").split("|")] for row in table]
-        cells = [row for row in cells if any(row)]
+        raw_cells = [[c.strip() for c in row.strip().strip("|").split("|")] for row in table]
+        if not any(any(row) for row in raw_cells):
+            return True
+        # A labelled answer grid has full column headings and then blank rows
+        # (occasionally with one example answer). It is intentionally sparse,
+        # not a collapsed table. A wholly blank ruled writing area is the same.
+        filled = [sum(bool(cell) for cell in row) for row in raw_cells]
+        if (
+            filled[0] >= 2
+            and all(count <= 1 for count in filled[1:])
+            and sum(count == 0 for count in filled[1:]) >= 2
+        ):
+            return True
+        cells = [row for row in raw_cells if any(row)]
         # The rows at the end that hold a label and nothing else.
         first = len(cells)
         while first and cells[first - 1][0] and not any(cells[first - 1][1:]):
@@ -1167,7 +2007,7 @@ def _convert_via_docling_subprocess(path: str) -> str:
     return _run_worker_subprocess(_DOCLING_WORKER_FLAG, path)["markdown"]
 
 
-def _run_worker_subprocess(flag: str, path: str) -> dict:
+def _run_worker_subprocess(flag: str, path: str, *extra: str) -> dict:
     """
     Runs this script as a child process with `flag` and returns the JSON it
     prints. Raises on any failure, including the child being killed by a
@@ -1188,7 +2028,7 @@ def _run_worker_subprocess(flag: str, path: str) -> dict:
     import subprocess
 
     child = subprocess.Popen(
-        [sys.executable, "-B", os.path.abspath(__file__), flag, path],
+        [sys.executable, "-B", os.path.abspath(__file__), flag, path, *extra],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -1249,7 +2089,7 @@ def _locate_indra_model_dir() -> str | None:
     return None
 
 
-def _indra_worker(path: str) -> int:
+def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
     """Child-process side of `_read_with_indra`: OCRs every page of `path`
     and prints {"pages": [markdown, ...], "doubtful": [page number, ...],
     "layers": [hidden text, ...]} (see ocr_pages.read_pdf).
@@ -1263,11 +2103,18 @@ def _indra_worker(path: str) -> int:
         converter = indra_ocr.load(
             path=model_dir, mode="ocr", threads=max(1, (os.cpu_count() or 2) - 1)
         )
-        pages, doubtful, layers = ocr_pages.read_pdf(converter, path)
+        pages, doubtful, layers = ocr_pages.read_pdf(
+            converter, path, page_numbers=page_numbers
+        )
     except Exception:
         return 1
     json.dump(
-        {"pages": pages, "doubtful": doubtful, "layers": layers},
+        {
+            "pages": pages,
+            "page_numbers": page_numbers or list(range(1, len(pages) + 1)),
+            "doubtful": doubtful,
+            "layers": layers,
+        },
         sys.stdout,
         ensure_ascii=False,
     )
@@ -1307,6 +2154,64 @@ class _HtmlTableCollector(HTMLParser):
 
 
 _HTML_TABLE_PATTERN = re.compile(r"<table>.*?</table>", re.DOTALL)
+
+
+def _dotted_contents_list(rows: list[list[str]], original_width: int) -> str | None:
+    """A dotted-leader contents grid as `- label — page`, not sparse columns."""
+    if original_width < 4 or len(rows) < 8 or any(len(row) != 2 for row in rows):
+        return None
+    for number_col, label_col in ((0, 1), (1, 0)):
+        numbered = [
+            (i, int(row[number_col]))
+            for i, row in enumerate(rows)
+            if re.fullmatch(r"\d{1,4}", row[number_col]) and row[label_col]
+        ]
+        if len(numbered) < max(8, math.ceil(0.75 * len(rows))):
+            continue
+        values = [value for _i, value in numbered]
+        if sum(b < a for a, b in zip(values, values[1:])) > 1:
+            continue
+        return "\n".join(
+            f"- {rows[i][label_col]} — {value}" for i, value in numbered
+        )
+    return None
+
+
+_OCR_CONTENTS_NUMBERED = re.compile(
+    r"(?:(?<=\s)|^)(\d{1,2})\.\s+(.+?)\s+(\d{1,3})"
+    r"(?=\s+(?:\d{1,2}\.\s+|[א-ת]\.\s+)|$)"
+)
+_OCR_CONTENTS_SECTION = re.compile(
+    r"(?:(?<=\s)|^)([א-ת])\.\s+(.+?)\s+(\d{1,3})(?=\s+\d{1,2}\.\s+)"
+)
+
+
+def _normalize_ocr_contents_page(markdown: str) -> str:
+    """Turns an OCR paragraph made from dotted leaders into a two-column list."""
+    if "תוכן העניינים" not in markdown or markdown.count("\n- ") >= 8:
+        return markdown
+    flat = " ".join(line.lstrip("# ").strip() for line in markdown.splitlines() if line.strip())
+    entries: list[tuple[int, str]] = []
+    for match in _OCR_CONTENTS_NUMBERED.finditer(flat):
+        label = f"{match.group(1)}. {match.group(2).strip(' ._')}"
+        entries.append((match.start(), f"- {label} — {match.group(3)}"))
+    for match in _OCR_CONTENTS_SECTION.finditer(flat):
+        label = f"{match.group(1)}. {match.group(2).strip(' ._')}"
+        entries.append((match.start(), f"- {label} — {match.group(3)}"))
+    intro = re.search(r"\b(מבוא)\s+(\d{1,3})(?=\s+1\.\s+)", flat)
+    if intro:
+        entries.append((intro.start(), f"- {intro.group(1)} — {intro.group(2)}"))
+    if len(entries) < 8:
+        return markdown
+    entries.sort()
+    return "## תוכן העניינים\n\n" + "\n".join(value for _at, value in entries)
+
+
+def _contents_entry_count(markdown: str) -> int:
+    return sum(
+        bool(re.match(r"^- .+ — \d{1,4}$", line.strip()))
+        for line in markdown.splitlines()
+    )
 
 # A question-number column such as `1א | 1ב | 2 | 15ב`. Indra reads the bold
 # alef of `15א` as a Latin N and writes `N15`, while the bet rows beside it
@@ -1352,6 +2257,9 @@ def _indra_tables_to_markdown(markdown: str) -> str:
         # A column with no text in any row is a gap or a ruling, not a column.
         used = [col for col in range(width) if any(row[col] for row in rows)]
         rows = [[row[col] for col in used] for row in rows]
+        contents = _dotted_contents_list(rows, width)
+        if contents is not None:
+            return contents
         width = len(used)
         lines = ["| " + " | ".join(c.replace("|", "\\|") for c in row) + " |" for row in rows]
         lines.insert(1, "| " + " | ".join("---" for _ in range(width)) + " |")
@@ -1505,6 +2413,34 @@ def _join_spaced_letters(pages: list[str]) -> list[str]:
     return ["\n".join(join(line) for line in page.split("\n")) for page in pages]
 
 
+def _prepared_indra_pages(reading: dict, repair_display: bool) -> list[tuple[int, str]]:
+    """Normalizes a full or sampled Indra worker response into numbered pages."""
+    raw = [
+        _normalize_ocr_contents_page(_indra_tables_to_markdown(page).strip())
+        for page in reading["pages"]
+    ]
+    if repair_display:
+        raw = _repair_display_fonts(raw, reading.get("layers"))
+    chunks = [chunk.strip() for chunk in _join_spaced_letters(raw)]
+    numbers = reading.get("page_numbers") or list(range(1, len(chunks) + 1))
+    return list(zip(numbers, chunks))
+
+
+def _read_indra_pages(path: str, page_numbers: list[int]) -> tuple[list[tuple[int, str]], set[int]]:
+    """Reads only `page_numbers`; used for cheap diagnosis before full OCR."""
+    if not page_numbers:
+        return [], set()
+    try:
+        reading = _run_worker_subprocess(
+            _INDRA_WORKER_FLAG, path, ",".join(map(str, page_numbers))
+        )
+    except Exception:
+        return [], set()
+    return _prepared_indra_pages(reading, repair_display=False), set(
+        reading.get("doubtful", [])
+    )
+
+
 def _read_with_indra(path: str) -> str | None:
     """
     Reads every page of the PDF from its image with Indra OCR. None when the
@@ -1518,29 +2454,20 @@ def _read_with_indra(path: str) -> str | None:
         return None
     try:
         reading = _run_worker_subprocess(_INDRA_WORKER_FLAG, path)
-        pages = reading["pages"]
     except Exception:
         return None
-    chunks = [
-        chunk.strip()
-        for chunk in _join_spaced_letters(
-            _repair_display_fonts(
-                [_indra_tables_to_markdown(page).strip() for page in pages],
-                reading.get("layers"),
-            )
-        )
-    ]
+    numbered = _prepared_indra_pages(reading, repair_display=True)
+    chunks = [chunk for _number, chunk in numbered]
     _hidden_text[:] = reading.get("layers") or []
     _doubtful_pages.clear()
     _doubtful_pages.update(
-        (number, chunks[number - 1]) for number in reading.get("doubtful", [])
+        (number, dict(numbered).get(number, ""))
+        for number in reading.get("doubtful", [])
     )
     try:
         from markitdown.converters import _pdf_converter
 
-        _pdf_converter.last_page_markdown[:] = [
-            (number, chunk) for number, chunk in enumerate(chunks, start=1)
-        ]
+        _pdf_converter.last_page_markdown[:] = numbered
     except Exception:
         pass
     text = "\n\n".join(chunk for chunk in chunks if chunk)
@@ -1890,7 +2817,9 @@ def _compare_with_hidden_text() -> tuple[str, str, str | None] | None:
     return "missing", note, f"{warning} Check {_format_pages(lost)}."
 
 
-def _check_completeness(path: str, text: str, route: list[str]) -> tuple[str, str, str | None]:
+def _check_completeness(
+    path: str, text: str, route: list[str], helpers: list | None = None
+) -> tuple[str, str, str | None]:
     """Compares the result with a second reading of the source (completeness.py)."""
     # Page images were read because the file's own text could not be trusted as
     # a source. A scan's hidden text can still be good enough to check against.
@@ -1906,19 +2835,93 @@ def _check_completeness(path: str, text: str, route: list[str]) -> tuple[str, st
     try:
         import completeness
 
-        return completeness.report(completeness.measure(path, text))
+        pages = None
+        if helpers:
+            import helper_files
+
+            pages = helper_files.pages_for_check(helpers, text)
+        return completeness.report(completeness.measure(path, text, pages))
     except Exception:
         # The check must never turn a finished conversion into a failure, and
         # must say so when it did not run.
         return "unverifiable", "Completeness not verified: the check could not run", None
 
 
+def _read_helpers(path: str, names: list[str]) -> list:
+    """The txt, html and xml files loaded together with the PDF at `path`."""
+    if not names:
+        return []
+    import helper_files
+    import pypdfium2
+
+    try:
+        document = pypdfium2.PdfDocument(path)
+        page_count = len(document)
+        document.close()
+    except Exception:
+        page_count = 0
+    return [helper_files.read(name, page_count) for name in names]
+
+
+def _check_reading_order(path: str, route: list[str]) -> tuple[str | None, bool]:
+    """A warning naming the pages whose text is out of place (reading_order.py),
+    and whether it calls for a review: words written backwards do, a paragraph
+    or note standing elsewhere on its page does not."""
+    # Page images were read because the file's own text could not be trusted.
+    if "indra" in route:
+        return None, False
+    try:
+        import reading_order
+
+        moved, backwards = reading_order.suspicious_pages(path, _current_pages())
+    except Exception:
+        # As with completeness: never turns a finished conversion into a failure.
+        return "The order of the text could not be checked against the PDF.", False
+    parts = []
+    if backwards:
+        parts.append(f"some words are written backwards on {_format_pages(backwards)}")
+    if moved:
+        parts.append(
+            "some lines are not in the order in which they stand on the page on "
+            + _format_pages(moved)
+        )
+    if not parts:
+        return None, False
+    return (
+        "The reading order may be wrong: " + "; ".join(parts)
+        + ". Compare with the original.",
+        bool(backwards),
+    )
+
+
+def _missing_source_pages(path: str, text: str) -> set[int]:
+    """PDF pages whose independent source reading finds substantial lost text.
+
+    This is intentionally separate from the user-facing completeness report:
+    it runs before the OCR decision so those pages can be repaired, while the
+    final report is recomputed against the text actually returned.
+    """
+    try:
+        import completeness
+
+        coverage = completeness.measure(path, text)
+        verdict, pages = completeness.judge(coverage)
+        return set(pages) if verdict == "missing" else set()
+    except Exception:
+        return set()
+
+
 def main() -> int:
     _disable_onnxruntime_telemetry()
     if len(sys.argv) == 3 and sys.argv[1] == _DOCLING_WORKER_FLAG:
         return _docling_worker(sys.argv[2])
-    if len(sys.argv) == 3 and sys.argv[1] == _INDRA_WORKER_FLAG:
-        return _indra_worker(sys.argv[2])
+    if len(sys.argv) in (3, 4) and sys.argv[1] == _INDRA_WORKER_FLAG:
+        pages = (
+            [int(value) for value in sys.argv[3].split(",") if value.isdecimal()]
+            if len(sys.argv) == 4
+            else None
+        )
+        return _indra_worker(sys.argv[2], pages)
 
     if len(sys.argv) in (4, 5) and sys.argv[1] == "--export-images":
         import image_export
@@ -1937,8 +2940,15 @@ def main() -> int:
         )
         return 0
 
+    helper_names: list[str] = []
+    if len(sys.argv) > 3 and sys.argv[2] == "--helpers":
+        helper_names = sys.argv[3:]
+        del sys.argv[2:]
     if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <path-to-file>", file=sys.stderr)
+        print(
+            f"Usage: {sys.argv[0]} <path-to-file> [--helpers <txt, html or xml of the same PDF> ...]",
+            file=sys.stderr,
+        )
         return 2
 
     path = sys.argv[1]
@@ -1959,6 +2969,7 @@ def main() -> int:
     # own text layer: docling produced it, and the sample of the text layer
     # (up to `_HEBREW_SAMPLE_MAX` pages) found next to no letters.
     ocr_derived = False
+    pdfium_recovered: set[int] = set()
 
     use_docling = False
     alpha_count = 0
@@ -1992,9 +3003,26 @@ def main() -> int:
 
     # A UTF-8 byte-order mark at the start of a text file survives decoding
     # as an invisible U+FEFF character in front of the first word.
-    text = text.lstrip("\ufeff")
+    text = _normalize_stretched_spaces(text.lstrip("\ufeff"))
+    if _TEXT_LAYER_PAGES:
+        _TEXT_LAYER_PAGES[:] = [
+            (number, _normalize_stretched_spaces(chunk))
+            for number, chunk in _TEXT_LAYER_PAGES
+        ]
+    if path.lower().endswith(".pdf"):
+        text, cleaned_pages, _table_repairs = _clean_pdf_reading(
+            text, list(_TEXT_LAYER_PAGES)
+        )
+        _TEXT_LAYER_PAGES[:] = cleaned_pages
+        text, recovered_pages, recovered = _recover_sparse_layout_pages(
+            path, text, list(_TEXT_LAYER_PAGES)
+        )
+        _TEXT_LAYER_PAGES[:] = recovered_pages
+        pdfium_recovered.update(recovered)
 
     warnings, needs_confirmation = _validate(text, ocr_derived=ocr_derived)
+    quality_model: tuple[Counter, int] | None = None
+    sampled_fonts = False
 
     if (
         (needs_confirmation or _structure_defects(text))
@@ -2002,6 +3030,22 @@ def main() -> int:
         and not ocr_derived
     ):
         text, warnings, needs_confirmation, repair = _repair(path, text, ocr_derived)
+        text = _normalize_stretched_spaces(text)
+        if _TEXT_LAYER_PAGES:
+            _TEXT_LAYER_PAGES[:] = [
+                (number, _normalize_stretched_spaces(chunk))
+                for number, chunk in _TEXT_LAYER_PAGES
+            ]
+        text, cleaned_pages, _table_repairs = _clean_pdf_reading(
+            text, list(_TEXT_LAYER_PAGES)
+        )
+        _TEXT_LAYER_PAGES[:] = cleaned_pages
+        text, recovered_pages, recovered = _recover_sparse_layout_pages(
+            path, text, list(_TEXT_LAYER_PAGES)
+        )
+        _TEXT_LAYER_PAGES[:] = recovered_pages
+        pdfium_recovered.update(recovered)
+        warnings, needs_confirmation = _validate(text, ocr_derived=False)
         if repair:
             route.append("repair")
             clean = not needs_confirmation and not _structure_defects(text)
@@ -2016,6 +3060,55 @@ def main() -> int:
                 ),
             )
 
+    # A long Hebrew PDF can carry a plausible-looking but wrong ToUnicode map:
+    # every page has plenty of text, yet valid Hebrew letters spell the wrong
+    # words. The conservative validators above cannot see that. OCR a small,
+    # stratified sample, try the existing safely-adopted font learner, and only
+    # pay for full OCR when several sample pages agree that it is cleaner.
+    if (
+        path.lower().endswith(".pdf")
+        and not ocr_derived
+        and hebrew_fraction >= _HEBREW_FRACTION_THRESHOLD
+        and _TEXT_LAYER_PAGES
+    ):
+        quality_model, sampled_damage, sampled_fonts = _sample_ocr_diagnosis(
+            path, list(_TEXT_LAYER_PAGES)
+        )
+        if quality_model is not None:
+            route.append("indra-sample")
+        if sampled_fonts:
+            route.append("font-learning")
+            text = "\n\n".join(
+                chunk.strip() for _number, chunk in _TEXT_LAYER_PAGES if chunk.strip()
+            )
+            text, cleaned_pages, _table_repairs = _clean_pdf_reading(
+                text, list(_TEXT_LAYER_PAGES)
+            )
+            _TEXT_LAYER_PAGES[:] = cleaned_pages
+            text, recovered_pages, recovered = _recover_sparse_layout_pages(
+                path, text, list(_TEXT_LAYER_PAGES)
+            )
+            _TEXT_LAYER_PAGES[:] = recovered_pages
+            pdfium_recovered.update(recovered)
+            warnings, needs_confirmation = _validate(text, ocr_derived=False)
+            warnings.insert(
+                0,
+                "Sampled offline OCR found and repaired a damaged PDF font map; "
+                "the remaining pages were checked against their page images.",
+            )
+        if sampled_damage:
+            needs_confirmation = True
+
+    # Completeness is an independent reading of the source. Run it before the
+    # OCR decision as well as for the final report: previously it ran only at
+    # the end, so it could prove that pages had lost text but was too late to
+    # trigger the page-image recovery intended to repair exactly that failure.
+    completeness_ocr_pages: set[int] = set()
+    if path.lower().endswith(".pdf"):
+        completeness_ocr_pages = _missing_source_pages(path, text)
+        if completeness_ocr_pages:
+            needs_confirmation = True
+
     if needs_confirmation and path.lower().endswith(".pdf"):
         # Nothing the text layer offers validates: read the page images. Kept
         # only when it validates clean, or (for a text layer that decoded to
@@ -2025,11 +3118,28 @@ def main() -> int:
         ocr_text = _read_with_indra(path)
         merged = None
         if ocr_text is not None and not ocr_derived:
-            learned_fonts = _learn_fonts_and_reread(path, _current_pages())
-            if learned_fonts:
+            structural_recovery = bool(
+                _reversed_bracket_lines(text)
+                or _mostly_empty_table_rows(text)
+                or _structure_defects(text)
+            )
+            # The stratified sample is the safety gate for font learning.  If
+            # it found neither a learnable map nor repeated OCR superiority,
+            # learning from the full OCR can fit that OCR's own errors and make
+            # a healthy text layer look damaged.
+            learned_fonts = sampled_fonts
+            if sampled_damage and not learned_fonts:
+                learned_fonts = _learn_fonts_and_reread(path, _current_pages())
+            if learned_fonts and "font-learning" not in route:
                 route.append("font-learning")
             merged = _merge_text_layer_and_ocr(
-                list(_TEXT_LAYER_PAGES), _current_pages(), check_order=learned_fonts
+                list(_TEXT_LAYER_PAGES),
+                _current_pages(),
+                check_order=learned_fonts or structural_recovery,
+                force_ocr_pages=completeness_ocr_pages,
+                quality_model=quality_model if sampled_damage else None,
+                doubtful_pages=set(_doubtful_pages),
+                allow_quality_replacement=sampled_damage,
             )
             # Kept when it passes the checks (the full OCR does not), or is no
             # worse: layout nits must not outweigh a result that needs review.
@@ -2040,14 +3150,30 @@ def main() -> int:
                     file=sys.stderr,
                 )
             if merged is not None and (
-                not _validate(merged)[1] or _badness(merged) <= _badness(ocr_text)
+                # When the sample found no character damage, full OCR is only
+                # a boundary oracle.  Its cleaner layout score must never
+                # overrule the exact native letters (a 154-page pointed book
+                # lost headings and names this way despite a sound text map).
+                not sampled_damage
+                or not _validate(merged)[1]
+                or _badness(merged) <= _badness(ocr_text)
             ):
                 ocr_text = merged
             else:
                 merged = None
         if ocr_text is not None:
+            ocr_text = _restore_cover_title_from_filename(
+                path, _normalize_stretched_spaces(ocr_text)
+            )
+            ocr_text, _unused_pages, _table_repairs = _clean_pdf_reading(
+                ocr_text, []
+            )
             ocr_warnings, ocr_needs = _validate(ocr_text)
-            if not ocr_needs or (not ocr_derived and _badness(ocr_text) < _badness(text)):
+            regresses = not ocr_derived and _candidate_regresses(text, ocr_text)
+            if not regresses and (
+                not ocr_needs
+                or (not ocr_derived and _badness(ocr_text) < _badness(text))
+            ):
                 text, warnings, needs_confirmation = ocr_text, ocr_warnings, ocr_needs
                 route.append("indra")
                 # Not in _validate: only the OCR knows how sure it was.
@@ -2085,6 +3211,16 @@ def main() -> int:
                 )
 
     if path.lower().endswith(".pdf"):
+        filename_words = set(
+            _HEBREW_WORD.findall(os.path.splitext(os.path.basename(path))[0])
+        )
+        text, heading_repairs = _repair_uncommon_heading_words(text, filename_words)
+        if heading_repairs:
+            wrong, right = next(iter(heading_repairs.items()))
+            warnings.append(
+                f"{len(heading_repairs)} uncommon heading word(s) were repaired "
+                f"from repeated body text (for example {wrong} to {right})."
+            )
         try:
             import pdf_extras
 
@@ -2093,7 +3229,40 @@ def main() -> int:
             # An extra: a finished conversion must not fail over it.
             warnings.append("Links and code blocks could not be restored from this PDF.")
 
-    verdict, completeness_note, missing_warning = _check_completeness(path, text, route)
+    if pdfium_recovered:
+        if "pdfium-layout" not in route:
+            route.append("pdfium-layout")
+        warnings.insert(
+            0,
+            "Collapsed layout grids were replaced with the PDF's alternate "
+            "embedded-text reading on "
+            + _format_pages(sorted(pdfium_recovered))
+            + "; the wording is preserved, but those grids are flattened to "
+            "plain text.",
+        )
+
+    helpers = _read_helpers(path, helper_names) if path.lower().endswith(".pdf") else []
+    verdict, completeness_note, missing_warning = _check_completeness(
+        path, text, route, helpers
+    )
+    if helpers:
+        try:
+            import helper_files
+
+            notes, helper_warnings = helper_files.compare(
+                helpers, text, _current_pages() or [(1, text)]
+            )
+            if notes:
+                completeness_note += ". Compared with " + "; ".join(notes)
+            warnings.extend(helper_warnings)
+        except Exception:
+            # An extra check: a finished conversion must not fail over it.
+            warnings.append("The helper files could not be compared with the result.")
+    if path.lower().endswith(".pdf"):
+        order_warning, unreadable = _check_reading_order(path, route)
+        if order_warning:
+            warnings.insert(0, order_warning)
+            needs_confirmation = needs_confirmation or unreadable
     if missing_warning:
         warnings.insert(0, missing_warning)
         needs_confirmation = True

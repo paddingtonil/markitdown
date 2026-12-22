@@ -16,8 +16,11 @@ from dataclasses import dataclass
 
 _HEBREW = re.compile(r"[א-ת]")
 _LETTER = re.compile(r"[^\W\d_]")
-# A ticked box, as Indra reads it.
-_TICKED = re.compile(r"^[区☒⊠]$")
+# Explicit checked-box glyphs, and a CJK character Indra has emitted for a
+# checked box in Hebrew material. `区` is also a real Chinese character, so it
+# must never be rewritten solely from its text on a non-RTL page.
+_TICKED = re.compile(r"^[☒⊠]$")
+_RTL_MISREAD_TICK = re.compile(r"^区$")
 _BULLET = re.compile(r"^\s*[•●▪◦]")
 # Indra's table is replaced when at least this share of its lines is in cells.
 _MIN_INSIDE = 0.8
@@ -168,7 +171,9 @@ def _table(cells: list[Cell], content: dict[int, list], rtl: bool, line_height: 
         cell = cells[index]
         row = _nearest(tops, cell.y0)
         column = _nearest(starts, -cell.x1 if rtl else cell.x0)
-        text = _TICKED.sub("X", cell_text(cell, items, rtl))
+        text = cell_text(cell, items, rtl)
+        if _TICKED.fullmatch(text) or (rtl and _RTL_MISREAD_TICK.fullmatch(text)):
+            text = "X"
         last = _nearest(ends, -cell.x0 if rtl else cell.x1)
         if row == 0 and column == 0 and last == len(ends) - 1 and len(tops) > 2:
             title = text.replace("<br>", " ")  # one cell over the whole table

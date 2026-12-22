@@ -101,6 +101,12 @@ for a, b, c, d in ((20, 20, 480, 380), (40, 40, 460, 360)):
 check("a cell filled by an inner table is still a cell", len(ot.find_cells(crowded, 20)) == 2)
 check("ticks stand in their columns", "| צנונית | X |  |\n| כרוב |  | X |" in out, out)
 
+# The same glyph is a real Chinese character. It is only evidence of Indra's
+# checked-box misreading when the surrounding table is right-to-left.
+ltr_cell = [ot.Cell(0, 0, 100, 20, 1)]
+out = ot._table(ltr_cell, {0: [([10, 2, 30, 18], "区")]}, False, 10)
+check("a genuine CJK character is not changed into a tick", "<td>区</td>" in out, out)
+
 
 # --- text layer: the background behind a line is not a rule ---
 def rect(x0, top, x1, bottom, color=(0, 0, 0)):

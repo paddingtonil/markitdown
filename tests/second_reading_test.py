@@ -38,6 +38,13 @@ noise = LAYER[:]
 noise[1] += " " + " ".join(f"jj{a}{b}" for a in "abcdefgh" for b in "abcdefgh")
 check("noise in the layer is not lost text", sr.report(sr.compare(noise, PAGES))[2] == [])
 
+broken_pointed = LAYER[:]
+broken_pointed[2] = "מילה ְּקַּז " + broken_pointed[2]
+pointed_matches = sr.compare(broken_pointed, lost)
+check("a page with detached hidden-layer points cannot force OCR",
+      pointed_matches[2].total == 0 and not pointed_matches[2].lost_text,
+      pointed_matches[2])
+
 # The OCR reads page 3 wrong at its own choice, and right when turned by 2.
 original = op.read_page
 op.read_page = lambda ocr, gray, turn=None: (PAGES[2] if turn == 2 else "CAGL", False)

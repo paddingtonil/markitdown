@@ -39,6 +39,14 @@ _MAX_GARBLED_SHARE = 0.05
 _GARBLED = re.compile(
     "(?<=.)[\u05da\u05dd\u05df\u05e3\u05e5](?=.)|\\d[\u05d0-\u05ea]|[\u05d0-\u05ea]\\d"
 )
+# A broken PDF text map can detach vowel points and place them before the next
+# letter (`רי ֵש`, `סנברג ְּקַּז`).  Such a page is not an independent source
+# of truth: treating the fragments as missing words makes a corrected OCR page
+# look incomplete. Even one is direct evidence that this page's hidden-text
+# reading detached a mark, so reject only that page as a reference while the
+# rest of the document is still checked.
+_FLOATING_MARK = re.compile(r"\s[\u0591-\u05c7]+(?=[א-ת])")
+_MAX_FLOATING_MARKS = 0
 # Loss is reported when at least this many words are gone, and they are more
 # than this share of one unit, or of the whole document.
 _MIN_LOST_WORDS = 10
@@ -180,9 +188,12 @@ def _without_furniture(texts: list[str]) -> list[str]:
     ]
 
 
-def measure(path: str, markdown: str) -> Coverage | None:
+def measure(
+    path: str, markdown: str, helper_pages: dict[int, str] | None = None
+) -> Coverage | None:
     """Returns None when this file type has no independent reading to compare
-    with, or the source cannot be read."""
+    with, or the source cannot be read. `helper_pages` (helper_files.py) stand
+    in for the pages the second reading says nothing usable about."""
     suffix = path[path.rfind("."):].lower()
     if suffix not in _READERS:
         return None
@@ -207,9 +218,20 @@ def measure(path: str, markdown: str) -> Coverage | None:
     units: list[Unit] = []
     unjudged: list[int] = []
     for number, text in enumerate(texts, start=1):
+        def is_unusable(source: list[str], text: str) -> bool:
+            garbled = sum(1 for word in source if _GARBLED.search(word))
+            floating_marks = len(_FLOATING_MARK.findall(text)) if kind == "page" else 0
+            return (
+                len(source) < _MIN_UNIT_WORDS
+                or garbled > _MAX_GARBLED_SHARE * len(source)
+                or floating_marks > _MAX_FLOATING_MARKS
+            )
+
         source = words(text)
-        garbled = sum(1 for word in source if _GARBLED.search(word))
-        if len(source) < _MIN_UNIT_WORDS or garbled > _MAX_GARBLED_SHARE * len(source):
+        if is_unusable(source, text) and (helper_pages or {}).get(number):
+            text = helper_pages[number]
+            source = words(text)
+        if is_unusable(source, text):
             unjudged.append(number)
             continue
         lost = []

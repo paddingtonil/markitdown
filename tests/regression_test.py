@@ -192,6 +192,7 @@ CHECKS: list[Check] = [
         # Latin bibliography whose brackets are mirrored in the file.
         name="Ministry guide (71pp) -- turned tables, callout notes, contents page, side labels",
         fixture="keilim_shluvim_rotated_tables_sidebars.pdf",
+        timeout=90,  # includes the ten-page Hebrew OCR diagnostic sample
         must_contain=[
             # Contents: section names above their entries, page number last.
             "- **מבוא**\n  - דבר מנהלת האגף \u2014 153",
@@ -1135,10 +1136,11 @@ good = "\n".join(f"שורה מספר {i}, טקסט רגיל לגמרי." for i i
 tl = [(1, "עמוד א תקין"), (2, "עמוד ב מ(cid:275)יאות"), (3, "עמוד ג תקין")]
 ocr = [(1, "OCR א"), (2, "OCR ב"), (3, "OCR ג")]
 merged = d._merge_text_layer_and_ocr(tl, ocr)
+forced = d._merge_text_layer_and_ocr(tl, ocr, force_ocr_pages={3})
 mismatch = d._merge_text_layer_and_ocr(tl, ocr[:2])
 blank = d._merge_text_layer_and_ocr([tl[0], tl[2]], ocr)
 print(json.dumps({
-    "merged": merged, "mismatch": mismatch, "blank": blank,
+    "merged": merged, "forced": forced, "mismatch": mismatch, "blank": blank,
     "final_pe": cmap.get(0x110), "tsadi": cmap.get(0x113), "nine": cmap.get(0x1a),
     "stray": cmap.get(0x10), "no_hebrew_untouched": sorted(ascii_only) == list(range(0x11, 0x1a)),
     "bad": d._validate(bad)[1], "good": d._validate(good)[1],
@@ -1167,6 +1169,8 @@ print(json.dumps({
         problems.append(f"per-page merge wrong: {data['merged']!r}")
     if data["blank"] != "עמוד א תקין\n\nOCR ב\n\nעמוד ג תקין":
         problems.append(f"a page missing from the text layer did not take the OCR: {data['blank']!r}")
+    if data["forced"] != "עמוד א תקין\n\nOCR ב\n\nOCR ג":
+        problems.append(f"a completeness-failed page did not take the OCR: {data['forced']!r}")
     if data["mismatch"] is not None:
         problems.append("a merge of readings covering different pages was not refused")
     if data["bad"] is not True:

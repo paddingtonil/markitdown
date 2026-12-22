@@ -80,6 +80,10 @@ verify_bundle() {
         || fail "$label: missing Contents/Resources/diagnostics.py"
     [[ -f "$app/Contents/Resources/completeness.py" ]] \
         || fail "$label: missing Contents/Resources/completeness.py"
+    [[ -f "$app/Contents/Resources/helper_files.py" ]] \
+        || fail "$label: missing Contents/Resources/helper_files.py"
+    [[ -f "$app/Contents/Resources/reading_order.py" ]] \
+        || fail "$label: missing Contents/Resources/reading_order.py"
     [[ -f "$app/Contents/Resources/font_learning.py" ]] \
         || fail "$label: missing Contents/Resources/font_learning.py"
     [[ -f "$app/Contents/Resources/pdf_extras.py" ]] \

@@ -99,7 +99,7 @@ private struct SupportedFormatsPopover: View {
     private let formats: [String] = [
         "Plain text, Markdown, HTML, CSV, JSON, RSS/Atom feeds",
         "Jupyter notebooks (.ipynb), EPUB, ZIP archives",
-        "PDF (.pdf)",
+        "PDF (.pdf), with its .txt, .html or .xml versions to check against",
         "Word (.docx), PowerPoint (.pptx), Excel (.xlsx, .xls)",
         "Outlook messages (.msg)",
         "Images — metadata/EXIF extraction only"

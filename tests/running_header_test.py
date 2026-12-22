@@ -30,6 +30,26 @@ check("body text is kept", all(f"עוד טקסט על {w}{w}." in c for w, c in 
 rows = [f"טקסט {w}\n\n| שם הפריט בטבלה | כמות לכל קבוצה |" for w in WORDS]
 check("a table row repeated on every page is kept", pdf._drop_running_headers(rows) == rows)
 
+boxed = [f"| לומדים להצליח |\n\nטקסט שונה על {w}" for w in WORDS]
+boxed_cleaned = pdf._drop_running_headers(boxed)
+check("a repeated one-cell table row at the page edge is furniture",
+      all("לומדים להצליח" not in page for page in boxed_cleaned), boxed_cleaned)
+
+boxed_middle = [f"פתיחה {w}\n\n| לומדים להצליח |\n\nסיום {w}" for w in WORDS]
+middle_cleaned = pdf._drop_repeated_single_cell_rows(boxed_middle)
+check("a repeated one-cell page title is removed even from the middle",
+      all("לומדים להצליח" not in page for page in middle_cleaned), middle_cleaned)
+
+cover_and_rows = ["לומדים להצליח\nכותרת משנה"] + boxed[1:]
+cover_cleaned = pdf._drop_running_headers(cover_and_rows)
+check("a plain cover title is not removed with boxed running titles",
+      cover_cleaned[0].startswith("לומדים להצליח"), cover_cleaned[0])
+
+numbered = [(n, f"טקסט {w}\n\n- {n} -") for n, w in enumerate(WORDS, start=5)]
+numbered_cleaned = pdf._drop_page_numbers(numbered)
+check("hyphen-wrapped printed page numbers are removed",
+      all(f"- {n} -" not in page for n, page in numbered_cleaned), numbered_cleaned)
+
 # The same header mirrored on some pages, and a short button on every page.
 title = "דמות הבוגרת והבוגר. המדיניות הפדגוגית הלאומית"
 pages = [

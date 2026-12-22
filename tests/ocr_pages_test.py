@@ -63,6 +63,20 @@ check("a clearly read page is read once", ocr.calls == 1, ocr.calls)
 ocr = Ocr([bad] * 4, chosen=0)
 check("a page no rotation can read is doubtful", op.read_page(ocr, gray)[1] is True)
 
+# Sparse pages used to bypass both rotation retry and the doubtful flag even
+# when every detected line had near-zero confidence.
+sparse_bad = page("CAGL", 0.01, count=19)
+ocr = Ocr([sparse_bad, page(GOOD, 0.95, count=8), sparse_bad, sparse_bad], chosen=0)
+text, doubtful = op.read_page(ocr, gray)
+check("a sparse low-confidence page tries other rotations", text == GOOD, text)
+check("a sparse page no rotation can read is doubtful",
+      op.is_doubtful(sparse_bad), op.mean_confidence(sparse_bad))
+
+# Long bad text must not be hidden by many short high-confidence labels.
+weighted = NS(lines=[NS(text="x", conf=0.99)] * 20 + [NS(text="bad " * 100, conf=0.1)])
+check("confidence is weighted by recognized text", op.mean_confidence(weighted) < 0.2,
+      op.mean_confidence(weighted))
+
 # Ornaments.
 lines = [NS(text="80", conf=0.6, box=None), NS(text="22", conf=0.99, box=None)]
 out = op._drop_ornament_headings("## 80\n\nטקסט\n\n## 22\n\n## מבוא", lines)

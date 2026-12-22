@@ -40,11 +40,60 @@ final class ConversionViewModel: ObservableObject {
         files.append(contentsOf: restored)
     }
 
+    /// Queues `urls`. A txt, html or xml file named like a PDF that comes with
+    /// it, or that is already in the list, joins that PDF's card instead of
+    /// getting its own (see `HelperFiles`).
     func addFiles(_ urls: [URL]) {
-        for url in Self.expandFolders(urls) {
-            let file = DroppedFile(url: url)
+        let all = Self.expandFolders(urls)
+        let newPDFs = all.filter(HelperFiles.isPDF)
+        var helpers: [URL: [URL]] = [:]
+        var documents: [URL] = []
+        for url in all {
+            if let pdf = HelperFiles.pdf(for: url, among: newPDFs) {
+                helpers[pdf, default: []].append(url)
+            } else if let pdf = HelperFiles.pdf(for: url, among: files.map(\.url)),
+                      let idx = files.firstIndex(where: { $0.url == pdf }) {
+                addHelpers([url], to: files[idx].id)
+            } else {
+                documents.append(url)
+            }
+        }
+        for url in documents {
+            let file = DroppedFile(url: url, helpers: helpers[url] ?? [])
             files.append(file)
             enqueue(file.id)
+        }
+    }
+
+    /// Adds helper files to a PDF's card and converts it again with them.
+    func addHelpers(_ urls: [URL], to id: DroppedFile.ID) {
+        guard let idx = index(of: id) else { return }
+        let new = urls.filter { !files[idx].helpers.contains($0) }
+        guard !new.isEmpty else { return }
+        files[idx].helpers += new
+        convertAgain(id)
+    }
+
+    /// Takes the helper files off a PDF's card and queues each as its own document.
+    func separateHelpers(_ file: DroppedFile) {
+        guard let idx = index(of: file.id), !files[idx].helpers.isEmpty else { return }
+        let helpers = files[idx].helpers
+        files[idx].helpers = []
+        convertAgain(file.id)
+        for url in helpers {
+            let document = DroppedFile(url: url)
+            files.append(document)
+            enqueue(document.id)
+        }
+    }
+
+    /// A conversion that is running with the old helper files is stopped; its
+    /// task sees that they changed and queues the file again.
+    private func convertAgain(_ id: DroppedFile.ID) {
+        if let current, current.id == id {
+            current.task.cancel()
+        } else {
+            enqueue(id)
         }
     }
 
@@ -77,14 +126,20 @@ final class ConversionViewModel: ObservableObject {
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             )
             var inside: [URL] = []
+            var helpers: [URL] = []
             while let child = enumerator?.nextObject() as? URL {
                 let values = try? child.resourceValues(forKeys: [.isRegularFileKey, .isPackageKey])
                 // A package (a .pages or .key bundle) counts as one document.
                 let isDocument = values?.isRegularFile == true || values?.isPackage == true
                 if isDocument && shouldConvert(child) {
                     inside.append(child)
+                } else if isDocument && HelperFiles.isHelper(child) {
+                    helpers.append(child)
                 }
             }
+            // Text and XML files in a folder count only beside their PDF.
+            let pdfs = inside.filter(HelperFiles.isPDF)
+            inside += helpers.filter { HelperFiles.pdf(for: $0, among: pdfs) != nil }
             inside.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             result.append(contentsOf: inside)
         }
@@ -142,10 +197,11 @@ final class ConversionViewModel: ObservableObject {
             // Skips a file whose card was removed while it waited.
             guard let idx = index(of: id) else { continue }
             let url = files[idx].url
+            let helpers = files[idx].helpers
             update(id, status: .converting)
             let task = Task {
                 do {
-                    let output = try await service.convert(fileURL: url)
+                    let output = try await service.convert(fileURL: url, helpers: helpers)
                     setCompleteness(id, output.completeness)
                     setImageCount(id, output.imageCount)
                     if output.needsConfirmation {
@@ -157,6 +213,9 @@ final class ConversionViewModel: ObservableObject {
                     update(id, status: .failed(error.localizedDescription))
                 }
                 current = nil
+                if let idx = index(of: id), files[idx].helpers != helpers {
+                    enqueue(id)
+                }
                 startNextIfIdle()
             }
             current = (id, task)
@@ -364,13 +423,19 @@ struct ContentView: View {
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty else { return false }
-        for provider in providers {
+        // The files are added together, once all of them have arrived, so a PDF
+        // and its helper files find each other whatever order they load in.
+        let group = DispatchGroup()
+        let dropped = DroppedURLs(count: providers.count)
+        for (position, provider) in providers.enumerated() {
+            group.enter()
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                DispatchQueue.main.async {
-                    viewModel.addFiles([url])
-                }
+                dropped.set(url, at: position)
+                group.leave()
             }
+        }
+        group.notify(queue: .main) {
+            viewModel.addFiles(dropped.urls)
         }
         return true
     }
@@ -402,6 +467,29 @@ struct ContentView: View {
             // Fallback for the unlikely case the menu item can't be found.
             NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         }
+    }
+}
+
+/// The addresses of one drop, in the order of the drop; each arrives on a
+/// background queue.
+private final class DroppedURLs: @unchecked Sendable {
+    private var values: [URL?]
+    private let lock = NSLock()
+
+    init(count: Int) {
+        values = Array(repeating: nil, count: count)
+    }
+
+    func set(_ url: URL?, at position: Int) {
+        lock.lock()
+        values[position] = url
+        lock.unlock()
+    }
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values.compactMap { $0 }
     }
 }
 

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 _MARKS = re.compile("[\u0591-\u05c7\"'\u05f3\u05f4]")
 _WORD = re.compile(r"(?<![^\W\d_])[^\W\d_]{3,}(?![^\W\d_])")
 _TAG = re.compile(r"<[^>]+>")
+_FLOATING_MARK = re.compile(r"\s[\u0591-\u05c7]+(?=[א-ת])")
 
 _MIN_PAGE_WORDS = 15
 _MIN_PAGES = 3
@@ -63,14 +64,24 @@ def compare(layers: list[str], pages: list[str]) -> list[PageMatch]:
     known = set().union(*ours)
     on_pages = Counter(word for page in theirs for word in page)
     known |= {word for word, count in on_pages.items() if count >= 2}
-    return [
-        PageMatch(
-            number,
-            sum(count for word, count in layer.items() if word in known),
-            [word for word in (layer - page).elements() if word in known],
+    matches = []
+    for number, (raw_layer, layer, page) in enumerate(
+        zip(layers, theirs, ours), start=1
+    ):
+        # Trust is document-wide, but a pointed page can still have a broken
+        # hidden layer (`סנברג ְּקַּז`). It must not force good native text to
+        # be replaced by our OCR. Exclude only that page from the comparison.
+        if _FLOATING_MARK.search(raw_layer):
+            matches.append(PageMatch(number, 0, []))
+            continue
+        matches.append(
+            PageMatch(
+                number,
+                sum(count for word, count in layer.items() if word in known),
+                [word for word in (layer - page).elements() if word in known],
+            )
         )
-        for number, (layer, page) in enumerate(zip(theirs, ours), start=1)
-    ]
+    return matches
 
 
 def report(matches: list[PageMatch]) -> tuple[str, str | None, list[int]]:

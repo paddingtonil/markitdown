@@ -182,6 +182,7 @@ final class ConversionService {
 
     func convert(
         fileURL: URL,
+        helpers: [URL] = [],
         timeout timeoutInterval: TimeInterval = ConversionService.conversionTimeout
     ) async throws -> ConversionOutput {
         let process = Process()
@@ -191,6 +192,7 @@ final class ConversionService {
           try await withCheckedThrowingContinuation { continuation in
             process.executableURL = pythonPath
             process.arguments = [driverPath.path, fileURL.path]
+                + (helpers.isEmpty ? [] : ["--helpers"] + helpers.map(\.path))
             // The local problem log is on unless the user turned it off in Settings.
             if UserDefaults.standard.object(forKey: "diagnosticsEnabled") as? Bool == false {
                 var environment = ProcessInfo.processInfo.environment

@@ -63,6 +63,12 @@ with tempfile.TemporaryDirectory() as folder:
 check("one missing word does not flag a web page", verdict == "verified", verdict)
 check("a missing word is named even below the warning limit", "not found: שבע" in summary, summary)
 
+check(
+    "a PDF reading with detached vowel points is not a completeness reference",
+    completeness._MAX_FLOATING_MARKS == 0
+    and len(completeness._FLOATING_MARK.findall("מילה ְּקַּז")) == 1,
+)
+
 _, _, warning = report(BODY, "אחת שתיים שלוש ארבע חמש")
 check("the warning lists every missing example", all(w in warning for w in ["שש", "שבע", "שמונה"]), warning)
 
