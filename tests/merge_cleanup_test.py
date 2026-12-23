@@ -122,13 +122,10 @@ blank_grid = "| | | |\n|---|---|---|\n" + "| | | |\n" * 8
 check("a wholly blank writing grid is not reported as damaged",
       not cd._mostly_empty_table_rows(blank_grid), cd._mostly_empty_table_rows(blank_grid))
 collapsed_grid = "| כותרת | | | |\n|---|---|---|---|\n" + "| | | טקסט | |\n" * 5
-alternate_text = "כותרת\n" + "טקסט רציף וברור שנשמר משכבת הטקסט החלופית. " * 8
-check("plain embedded text may replace a proven collapsed layout grid",
-      cd._alternate_page_is_safer(collapsed_grid, alternate_text))
-check("plain embedded text never replaces a sound table",
-      not cd._alternate_page_is_safer(answer_grid, alternate_text))
-check("a PDFium page number wrapped in punctuation is removed only at the edge",
-      cd._drop_pdfium_edge_page_number("- -124\nטקסט\n6") == "טקסט\n6")
+check("a collapsed layout grid becomes lines of text",
+      cd._undo_collapsed_grids(collapsed_grid) == ("כותרת\n" + "טקסט\n" * 5, 1), cd._undo_collapsed_grids(collapsed_grid))
+check("a sound table is never undone",
+      cd._undo_collapsed_grids(answer_grid) == (answer_grid, 0))
 
 # Sampling spans the book but deliberately includes its opening matter, where
 # title and contents fonts commonly differ from the body font.

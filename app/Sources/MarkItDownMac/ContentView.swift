@@ -201,7 +201,9 @@ final class ConversionViewModel: ObservableObject {
             update(id, status: .converting)
             let task = Task {
                 do {
-                    let output = try await service.convert(fileURL: url, helpers: helpers)
+                    let output = try await service.convert(fileURL: url, helpers: helpers) { progress in
+                        Task { @MainActor in self.setProgress(id, progress) }
+                    }
                     setCompleteness(id, output.completeness)
                     setImageCount(id, output.imageCount)
                     if output.needsConfirmation {
@@ -226,6 +228,16 @@ final class ConversionViewModel: ObservableObject {
     private func update(_ id: DroppedFile.ID, status: DroppedFile.Status) {
         guard let idx = index(of: id) else { return }
         files[idx].status = status
+        files[idx].progress = nil
+    }
+
+    /// Reports hop threads one by one, so one can arrive after a newer one or
+    /// after the result: only a running conversion moves, and only forwards.
+    private func setProgress(_ id: DroppedFile.ID, _ progress: ConversionProgress) {
+        guard let idx = index(of: id), files[idx].status == .converting,
+              progress.fraction >= files[idx].progress?.fraction ?? 0
+        else { return }
+        files[idx].progress = progress
     }
 
     private func setCompleteness(_ id: DroppedFile.ID, _ note: String?) {

@@ -147,6 +147,42 @@ def _render_markdown_table(rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+_RANGE_CELL_RE = re.compile(r"(\d{1,4})(\s*[-–]\s*)(\d{1,4})(?=\s|$)")
+
+
+def _order_range_column(column: list[str]) -> list[str]:
+    """
+    `6 – 4`, `10 – 7`, `11 – 14 בנים` as `4 – 6`, `7 – 10`, `11 – 14 בנים`. A
+    Hebrew table sets a range from right to left; a cell with a word in it was
+    put in reading order, but one with only numbers says nothing about its
+    direction. The column does: turned round, its ranges must follow one another
+    without overlap, which a column of subtractions or scores does not.
+    """
+    turned = list(column)
+    ranges: list[tuple[int, int]] = []
+    changed = False
+    for i, cell in enumerate(column):
+        match = _RANGE_CELL_RE.match(cell.strip())
+        if not match:
+            continue
+        low, dash, high = int(match.group(1)), match.group(2), int(match.group(3))
+        if low > high:
+            if match.end() != len(cell.strip()):
+                return column
+            turned[i] = f"{match.group(3)}{dash}{match.group(1)}"
+            low, high = high, low
+            changed = True
+        ranges.append((low, high))
+    # A second series (boys, then girls) may start again further down; the
+    # first two ranges must already follow one another.
+    if not changed or len(ranges) < 2:
+        return column
+    follows = [a[1] < b[0] for a, b in zip(ranges, ranges[1:])]
+    if follows[0] and sum(follows) >= 0.6 * len(follows):
+        return turned
+    return column
+
+
 def _defer_table(rows: list[list[str]], sparse: bool = False) -> str:
     """
     Registers a table (rows in physical left-to-right column order) and
@@ -166,6 +202,11 @@ def _resolve_deferred_tables(markdown: str) -> str:
         rows, page_counts, sparse = _pending_tables[int(index)]
         if _table_reads_rtl(rows, page_counts, document_counts):
             rows = [list(reversed(row)) for row in rows]
+            columns = [
+                _order_range_column([row[i] if i < len(row) else "" for row in rows])
+                for i in range(max(map(len, rows), default=0))
+            ]
+            rows = [list(row) for row in zip(*columns)]
         if sparse:
             filled = ([cell for cell in row if cell.strip()] for row in rows)
             text = "\n".join(" ".join(row) for row in filled if row)
@@ -1240,6 +1281,42 @@ def _codes_the_font_corrects(
     return corrections
 
 
+def _install_font_table_reading() -> None:
+    """
+    Corrects how pdfminer reads the usual kind of font table (cmap format 4).
+    An offset into its list of glyphs counts from the offset's own place in the
+    array; pdfminer counts from the start of the array, so in the third run of
+    characters every glyph is read two places too early. The digits of a real
+    worksheet were in such a run: 0 was taken for 2, and 550 came out as 772.
+    """
+    import struct
+
+    from pdfminer.pdffont import TrueTypeFont
+
+    def parse_cmap_format_4(self, fp, char2gid):  # type: ignore[no-untyped-def]
+        fp.read(4)
+        (doubled_count, _, _, _) = struct.unpack(">HHHH", fp.read(8))
+        count = doubled_count // 2
+        ends = struct.unpack(f">{count}H", fp.read(2 * count))
+        fp.read(2)
+        starts = struct.unpack(f">{count}H", fp.read(2 * count))
+        deltas = struct.unpack(f">{count}h", fp.read(2 * count))
+        array = fp.tell()
+        offsets = struct.unpack(f">{count}H", fp.read(2 * count))
+        for i, (start, end, delta, offset) in enumerate(zip(starts, ends, deltas, offsets)):
+            if not offset:
+                for char in range(start, end + 1):
+                    char2gid[char] = (char + delta) & 0xFFFF
+                continue
+            fp.seek(array + 2 * i + offset)
+            for char in range(start, end + 1):
+                (glyph,) = struct.unpack(">H", fp.read(2))
+                if glyph:  # 0: the font has no such character
+                    char2gid[char] = (glyph + delta) & 0xFFFF
+
+    TrueTypeFont.parse_cmap_format_4 = parse_cmap_format_4  # type: ignore[method-assign]
+
+
 def _apply_font_table_corrections(font: Any, spec: Any) -> None:
     from io import BytesIO
 
@@ -1290,6 +1367,7 @@ def _install_composite_font_gap_fill() -> None:
 
 
 if _dependency_exc_info is None:
+    _install_font_table_reading()
     _install_hebrew_glyph_name_priority()
     _install_composite_font_gap_fill()
 
@@ -2140,6 +2218,16 @@ _SYMBOL_FONT_SIGNS = {
     ("wingdings", "\uf0fc"): "✓",
     ("wingdings2", "\uf04f"): "✗",
     ("wingdings2", "\uf050"): "✓",
+    # Symbol, the font Word's equation editor takes its signs from: without
+    # them `2×4` came out as `24`. Its bullet (F0B7) is left to the bullet rules.
+    **{
+        ("symbol", code): sign
+        for code, sign in {
+            "\uf02b": "+", "\uf02d": "−", "\uf03c": "<", "\uf03d": "=", "\uf03e": ">",
+            "\uf0a3": "≤", "\uf0b0": "°", "\uf0b1": "±", "\uf0b3": "≥", "\uf0b4": "×",
+            "\uf0b8": "÷", "\uf0b9": "≠", "\uf0bb": "≈", "\uf0d6": "√",
+        }.items()
+    },
 }
 
 
@@ -2150,7 +2238,8 @@ def _name_symbol_font_signs(page: Any) -> bool:
     for c in page.chars:
         if _PUA_PATTERN.match(c["text"]):
             font = re.sub(r"[^a-z0-9]", "", c["fontname"].split("+")[-1].lower())
-            sign = _SYMBOL_FONT_SIGNS.get((font.removesuffix("regular"), c["text"]))
+            font = font.removesuffix("regular").removesuffix("mt")
+            sign = _SYMBOL_FONT_SIGNS.get((font, c["text"]))
             if sign:
                 c["text"] = sign
                 named = True
@@ -2193,9 +2282,48 @@ def _drop_letters_drawn_twice(page: Any) -> bool:
             repeated.add(id(c))
         else:
             seen.setdefault((c["text"], row), []).append(c)
+    repeated |= _shadow_letters(page.chars)
     if repeated:
         page.objects["char"] = [c for c in page.chars if id(c) not in repeated]
     return bool(repeated)
+
+
+def _shadow_letters(chars: list[dict]) -> set[int]:
+    """
+    The ids of the letters that are the shadow of a heading: the same words in
+    another colour, all moved by the same small step (WordArt and the text
+    effects of Word). Read as text, `חלק 1:` came out as `חחללקק 11::`. The other
+    colour and the common step tell a shadow from a letter that is really
+    written twice.
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for c in chars:
+        groups.setdefault((c["text"], c["fontname"], round(c["size"], 1)), []).append(c)
+    # (size, step) -> pairs of a letter and its copy. Not the font: Word sets the
+    # colon of a bold heading in the regular one.
+    pairs: dict[tuple, list[tuple[dict, dict]]] = {}
+    for (_text, _font, size), same in groups.items():
+        same.sort(key=lambda c: c["x0"])
+        reach = 0.1 * size
+        for i, first in enumerate(same):
+            for second in same[i + 1 :]:
+                right = second["x0"] - first["x0"]
+                if right > reach:
+                    break
+                down = second["top"] - first["top"]
+                if abs(down) > reach or right + abs(down) < 0.2:
+                    continue
+                if first.get("non_stroking_color") == second.get("non_stroking_color"):
+                    continue
+                pairs.setdefault((size, round(right * 2), round(down * 2)), []).append(
+                    (first, second)
+                )
+    shadows: set[int] = set()
+    for found in pairs.values():
+        # One or two letters can lie close to their like by chance.
+        if sum(1 for first, _second in found if first["text"].strip()) >= 3:
+            shadows.update(id(second) for _first, second in found)
+    return shadows
 
 
 def _centre_in(obj: dict, left: float, top: float, right: float, bottom: float) -> bool:
@@ -3568,6 +3696,60 @@ def _tables_from_rules(page: Any, tables: list[Any]) -> list[Any]:
     return kept
 
 
+# A cell is large enough to write in from about this width on, in points.
+_WRITING_CELL_WIDTH = 60
+_DRAWN_CELL_SIDE = 40
+# An empty grid narrower than this, all its columns together, is no form.
+_WRITING_TABLE_WIDTH = 100
+
+
+def _is_drawn_grid(table: Any, data: list[list[str | None]]) -> bool:
+    """
+    Whether a grid of rules is a drawing: squared paper, a shape made of
+    squares, a cube. Its cells are small, none is wide enough to write in, and
+    they hold nothing, or here and there a number that names a part of the
+    drawing. A form to fill in has at least one column wide enough for words, and
+    a table of numbers has most of its cells filled. The drawing itself is a
+    picture (see engine/image_export.py); as a table it was a block of empty
+    cells.
+    """
+    cells = table.cells
+    filled = [text for row in data for cell in row if (text := (cell or "").strip())]
+    if not cells or len(filled) > 0.08 * len(cells) or any(len(text) > 2 for text in filled):
+        return False
+    # Empty and narrow as a whole: no titles, and no room to write.
+    if not filled and table.bbox[2] - table.bbox[0] < _WRITING_TABLE_WIDTH:
+        return True
+    widths = sorted(cell[2] - cell[0] for cell in cells)
+    heights = sorted(cell[3] - cell[1] for cell in cells)
+    middle = len(cells) // 2
+    return (
+        widths[-1] < _WRITING_CELL_WIDTH
+        and widths[middle] <= _DRAWN_CELL_SIDE
+        and heights[middle] <= _DRAWN_CELL_SIDE
+    )
+
+
+def _is_scattered_labels(page: Any, content: str | None) -> bool:
+    """
+    Whether the tables in `content`, found from the positions of words alone, are
+    the labels of drawings: nearly empty, every one, on a page with a drawn grid.
+    """
+    tables = [
+        [(cell or "").strip() for row in _pending_tables[int(token.group(2))][0] for cell in row]
+        for token in _TABLE_TOKEN_PATTERN.finditer(content or "")
+    ]
+    # One to three labels each; a table of numbers with gaps has more.
+    if not tables or any(
+        sum(map(bool, cells)) > min(3, 0.5 * len(cells)) for cells in tables
+    ):
+        return False
+    try:
+        return any(_is_drawn_grid(table, table.extract()) for table in page.find_tables())
+    except Exception:
+        return False
+
+
 def _is_one_row_table(page: Any, table: Any, data: list[list[str | None]]) -> bool:
     """
     Whether a single ruled row is a table rather than stray shapes: at least
@@ -3588,6 +3770,82 @@ def _is_one_row_table(page: Any, table: Any, data: list[list[str | None]]) -> bo
         if c["text"].strip() and _centre_in(c, left, top, right, bottom)
         for x in inner
     )
+
+
+# Narrower than this, in points, a column between two rules holds no text.
+_SLIVER_WIDTH = 8
+
+
+def _with_uncelled_text(
+    page: Any, table: Any, data: list[list[str | None]]
+) -> list[list[str | None]]:
+    """
+    `data`, the text of `table`, with the text that stands in none of its cells.
+
+    A cell needs a rule on each side. Where the rows of a table have no rule at
+    its outer edge, `extract()` drops the last column without a word: a price
+    list kept the children's prices and lost the adults'. The columns are taken
+    from the row with the most cells, without the slivers that frame its titles.
+    Unchanged when no text is outside the cells.
+    """
+
+    def middle(char: Any) -> tuple[float, float]:
+        return (char["x0"] + char["x1"]) / 2, (char["top"] + char["bottom"]) / 2
+
+    def inside(char: Any, box: Any) -> bool:
+        x, y = middle(char)
+        return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+    loose = [
+        char
+        for char in page.chars
+        if char["text"].strip()
+        and inside(char, table.bbox)
+        and not any(inside(char, cell) for cell in table.cells)
+    ]
+    rows = [row.cells for row in table.rows]
+    if not loose or len(rows) != len(data):
+        return data
+    full = max(rows, key=lambda cells: sum(cell is not None for cell in cells))
+    columns = [
+        (cell[0], cell[2]) for cell in full if cell and cell[2] - cell[0] >= _SLIVER_WIDTH
+    ]
+    if len(columns) < 2:
+        return data
+
+    def column_of(left: float, right: float) -> int:
+        return max(
+            range(len(columns)),
+            key=lambda i: min(right, columns[i][1]) - max(left, columns[i][0]),
+        )
+
+    completed = []
+    placed = 0
+    for cells, texts in zip(rows, data):
+        row: list[str | None] = [None] * len(columns)
+
+        def put(text: str | None, left: float, right: float) -> None:
+            if text and text.strip():
+                at = column_of(left, right)
+                row[at] = f"{row[at]}\n{text}" if row[at] else text
+
+        drawn = [cell for cell in cells if cell]
+        for cell, text in zip(cells, texts):
+            if cell:
+                put(text, cell[0], cell[2])
+        if drawn:
+            top, bottom = min(c[1] for c in drawn), max(c[3] for c in drawn)
+            mine = [char for char in loose if top <= middle(char)[1] <= bottom]
+            placed += len(mine)
+            for at in range(len(columns)):
+                own = [c for c in mine if column_of(c["x0"], c["x1"]) == at]
+                if own:
+                    left, right = min(c["x0"] for c in own), max(c["x1"] for c in own)
+                    area = (left - 1, min(c["top"] for c in own) - 1, right + 1, max(c["bottom"] for c in own) + 1)
+                    put(page.within_bbox(area, strict=False).extract_text(), left, right)
+        completed.append(row)
+    # Text between the rows: this is not a table with an open side.
+    return completed if placed == len(loose) else data
 
 
 def _extract_page_with_line_tables(page: Any) -> str | None:
@@ -3656,6 +3914,9 @@ def _extract_page_with_line_tables(page: Any) -> str | None:
             data = table.extract()
         except Exception:
             continue
+        if _is_drawn_grid(table, data):
+            continue
+        data = _with_uncelled_text(page, table, data)
         # One row is normally a stray rect, except when it is the tail of a
         # row that a page break cut: a ruled table running down most of the
         # page with several columns (the curriculum annex's last page of
@@ -4993,6 +5254,8 @@ class PdfConverter(DocumentConverter):
                                 column_page_count += 1
                             else:
                                 page_content = _extract_form_content_from_words(page)
+                                if _is_scattered_labels(page, page_content):
+                                    page_content = None
                         image_count = len(raw_page.images)
                         if image_count > 0:
                             image_page_counts[page_idx + 1] = image_count

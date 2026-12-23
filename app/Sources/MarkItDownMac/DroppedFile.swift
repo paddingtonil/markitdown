@@ -19,6 +19,8 @@ struct DroppedFile: Identifiable, Equatable {
     let id: UUID
     let url: URL
     var status: Status
+    /// How far the running conversion has come; nil when it does not report it.
+    var progress: ConversionProgress?
     /// The driver's completeness line, once the file has been converted.
     var completeness: String?
     /// Content pictures of a PDF that can be saved beside the Markdown (see `ConversionOutput.imageCount`).

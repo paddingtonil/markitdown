@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-A native macOS app (SwiftUI) that converts dropped files to Markdown with a bundled Python engine, fully offline. Its focus is Hebrew PDFs. `README.md` records why each rule in the engine exists and what was measured; read the matching section before changing a heuristic, and update it with the change.
+A native macOS app (SwiftUI) that converts dropped files to Markdown with a bundled Python engine, offline by default. Its focus is Hebrew PDFs. `README.md` records why each rule in the engine exists and what was measured; read the matching section before changing a heuristic, and update it with the change.
 
 ## Branches
 
@@ -46,7 +46,7 @@ After any change to `_pdf_converter.py` or `convert_driver.py`, run the regressi
 
 ## Architecture
 
-`ConversionService.swift` runs `engine/convert_driver.py <file>` as a subprocess, one file at a time, and decodes a single JSON object from stdout: `markdown`, `warnings`, `needs_confirmation`, `completeness`, `image_count`. Nothing else may be printed to stdout. A non-zero exit means the conversion failed.
+`ConversionService.swift` runs `engine/convert_driver.py <file>` as a subprocess, one file at a time, and decodes a single JSON object from stdout: `markdown`, `warnings`, `needs_confirmation`, `completeness`, `image_count`. Nothing else may be printed to stdout. Progress goes to stderr as `@progress {...}` lines (`progress.py`). A non-zero exit means the conversion failed.
 
 The driver's flow for a PDF:
 
@@ -64,6 +64,12 @@ Most Hebrew logic (line direction, columns, tables, broken font maps) is in the 
 
 - **Never silently wrong.** Fix problems automatically and choose engines without asking the user. If a problem can't be fixed, say so in `warnings`, or set `needs_confirmation` so the file lands in "Needs review". A new kind of failure needs three things: the fix, a detection signal and a regression check.
 - Warnings must be worth reading. Measure a new threshold against the existing fixtures so that clean documents stay quiet.
-- **Offline.** Conversion never touches the network. `web_import.py` is the only network feature and connects only for addresses the user supplies. Don't add cloud transcription or cloud OCR.
+- **Offline by default.** Conversion never touches the network on its own. `web_import.py` connects only for addresses the user supplies. The one permitted exception for conversion is cloud reading of failed pages (planned, not built yet), under all of these conditions:
+  - It is off by default, and is offered only after every local reading of a page has failed.
+  - The user approves each file separately, after seeing the page numbers and the estimated cost. There is no "always allow".
+  - Only images of the failed pages are sent, never the file name or other pages.
+  - The API key is entered by the user and kept in the Keychain, never in a file or a log.
+  - The result passes the same checks as local readings and is marked as coming from the cloud.
+  - Don't add any other cloud transcription or cloud OCR, and no cloud package to the runtime.
 - The diagnostics log records kinds of problems, never file names, paths or document text.
 - Trust a new test only after seeing it fail with the bug put back.

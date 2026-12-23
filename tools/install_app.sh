@@ -74,6 +74,8 @@ verify_bundle() {
         || fail "$label: missing executable Contents/MacOS/$EXECUTABLE_NAME"
     [[ -f "$app/Contents/Resources/convert_driver.py" ]] \
         || fail "$label: missing Contents/Resources/convert_driver.py"
+    [[ -f "$app/Contents/Resources/progress.py" ]] \
+        || fail "$label: missing Contents/Resources/progress.py"
     [[ -f "$app/Contents/Resources/web_import.py" ]] \
         || fail "$label: missing Contents/Resources/web_import.py"
     [[ -f "$app/Contents/Resources/diagnostics.py" ]] \

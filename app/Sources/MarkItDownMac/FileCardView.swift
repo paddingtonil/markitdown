@@ -141,9 +141,13 @@ struct FileCardView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(DS.Color.neutral700)
             case .converting:
-                IndeterminateBar()
-                    .frame(height: 4)
-                    .frame(maxWidth: 220)
+                if let progress = file.progress {
+                    progressLines(progress)
+                } else {
+                    IndeterminateBar()
+                        .frame(height: 4)
+                        .frame(maxWidth: 220)
+                }
             case .done(let markdown, let warnings):
                 Text(DroppedFile.metaLine(fileTypeLabel: file.fileTypeLabel, markdown: markdown))
                     .font(.system(size: 12))
@@ -167,6 +171,33 @@ struct FileCardView: View {
                     .textSelection(.enabled)
             }
         }
+    }
+
+    /// The bar, the percentage and the time left, over what is being done.
+    private func progressLines(_ progress: ConversionProgress) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                ProgressBar(fraction: progress.fraction)
+                    .frame(height: 6)
+                    .frame(maxWidth: 220)
+                Text(progress.percentText)
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(DS.Color.accent700)
+                    .fixedSize()
+                if let timeLeft = progress.timeLeftText {
+                    Text(timeLeft)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DS.Color.neutral700)
+                        .lineLimit(1)
+                }
+            }
+            Text(progress.stageText)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(DS.Color.neutral700)
+                .lineLimit(1)
+        }
+        .padding(.top, 2)
+        .accessibilityElement(children: .combine)
     }
 
     /// Whether the source's words arrived. Shown on every converted card, so
@@ -463,9 +494,27 @@ private struct SpinningRing: View {
     }
 }
 
-/// An indeterminate progress bar (a sliding highlight segment) for the
-/// "converting" card state. Real conversion progress isn't granular, so
-/// this loops rather than showing a fabricated fraction.
+/// The share of a conversion that is done.
+private struct ProgressBar: View {
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(DS.Color.neutral200)
+                Capsule()
+                    .fill(DS.Color.accent)
+                    .frame(width: max(proxy.size.height, proxy.size.width * fraction))
+            }
+        }
+        .animation(.easeOut(duration: 0.4), value: fraction)
+        .accessibilityHidden(true)
+    }
+}
+
+/// An indeterminate progress bar (a sliding highlight segment), until the
+/// first progress report and for formats that send none: it loops rather
+/// than showing a fabricated fraction.
 private struct IndeterminateBar: View {
     @State private var animate = false
 

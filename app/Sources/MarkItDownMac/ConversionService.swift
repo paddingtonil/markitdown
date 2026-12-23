@@ -187,7 +187,8 @@ final class ConversionService {
     func convert(
         fileURL: URL,
         helpers: [URL] = [],
-        timeout timeoutInterval: TimeInterval = ConversionService.conversionTimeout
+        timeout timeoutInterval: TimeInterval = ConversionService.conversionTimeout,
+        onProgress: @escaping @Sendable (ConversionProgress) -> Void = { _ in }
     ) async throws -> ConversionOutput {
         let process = Process()
         let timedOut = SynchronizedFlag()
@@ -197,12 +198,13 @@ final class ConversionService {
             process.executableURL = pythonPath
             process.arguments = Self.pythonOptions + [driverPath.path, fileURL.path]
                 + (helpers.isEmpty ? [] : ["--helpers"] + helpers.map(\.path))
+            var environment = ProcessInfo.processInfo.environment
+            environment["MARKITDOWN_PROGRESS"] = "1"
             // The local problem log is on unless the user turned it off in Settings.
             if UserDefaults.standard.object(forKey: "diagnosticsEnabled") as? Bool == false {
-                var environment = ProcessInfo.processInfo.environment
                 environment["MARKITDOWN_DIAGNOSTICS"] = "0"
-                process.environment = environment
             }
+            process.environment = environment
 
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
@@ -210,7 +212,7 @@ final class ConversionService {
             process.standardError = stderrPipe
 
             let stdoutData = SynchronizedData()
-            let stderrData = SynchronizedData()
+            let stderrData = SynchronizedStderr()
 
             stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
@@ -221,7 +223,7 @@ final class ConversionService {
             stderrPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
                 if !data.isEmpty {
-                    stderrData.append(data)
+                    stderrData.append(data).forEach(onProgress)
                 }
             }
 
@@ -317,6 +319,28 @@ private final class SynchronizedData: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return data
+    }
+}
+
+/// The driver's stderr with the progress lines taken out as they arrive.
+private final class SynchronizedStderr: @unchecked Sendable {
+    private var errors = Data()
+    private var filter = ProgressLineFilter()
+    private let lock = NSLock()
+
+    func append(_ chunk: Data) -> [ConversionProgress] {
+        lock.lock()
+        defer { lock.unlock() }
+        let (reports, rest) = filter.feed(chunk)
+        errors.append(rest)
+        return reports
+    }
+
+    /// The error text alone.
+    var value: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return errors + filter.remainder
     }
 }
 

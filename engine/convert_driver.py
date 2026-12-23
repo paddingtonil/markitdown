@@ -60,6 +60,8 @@ from html.parser import HTMLParser
 # interpreter is started with -I, which leaves the script's folder off the path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import progress  # noqa: E402
+
 # Matches the summary note `_pdf_converter.py` appends when a PDF contains
 # images (diagrams, illustrations, numerals drawn as graphics) that have no
 # text-layer representation -- see that file for why. Reusing its own
@@ -453,6 +455,27 @@ def _is_book_structure(lines: list[str], spots: list[int]) -> bool:
     return len(above) == 1 and above.pop().startswith("#")
 
 
+_MARK_FIRST = re.compile(r"[.,:;?!]\s?[א-ת]")
+_MARK_LAST = re.compile(r"[א-ת][\'\"״׳)]?[.,:;?!]$")
+_TURNED_LINES_MIN = 3
+# About a page. A few turned pages must show in a long book.
+_TURNED_LINES_WINDOW = 40
+
+
+def _lines_from_last_word(markdown: str) -> list[str]:
+    """Hebrew lines that open with a closing mark, where more lines do so than
+    close with one. Measured on 40 pages of different files: found on 6 of the 7
+    whose lines were turned round, and on none of the others."""
+    body = [ln.strip() for ln in markdown.splitlines() if ln.strip() and not ln.lstrip().startswith("|")]
+    found: list[str] = []
+    for start in range(0, len(body), _TURNED_LINES_WINDOW):
+        lines = body[start : start + _TURNED_LINES_WINDOW]
+        first = [ln for ln in lines if _MARK_FIRST.match(ln)]
+        if len(first) >= _TURNED_LINES_MIN and len(first) > sum(bool(_MARK_LAST.search(ln)) for ln in lines):
+            found += first
+    return found
+
+
 def _structure_defects(markdown: str) -> list[tuple[str, int]]:
     lines = markdown.splitlines()
     body = [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("|")]
@@ -604,6 +627,21 @@ def _normalize_rtl_numbering(markdown: str) -> str:
     return "\n".join(lines)
 
 
+def _letters_are_damaged(markdown: str) -> bool:
+    """
+    Whether the letters themselves are wrong, not only their layout: characters
+    the fonts could not decode, symbols where letters belong, or spelling no
+    Hebrew text has. The thresholds are those that send a file to review.
+    """
+    rate = _hebrew_violation_rate(markdown)
+    return (
+        (rate is not None and rate > _HEBREW_VIOLATION_RATE_THRESHOLD)
+        or len(_hebrew_symbol_substitution_lines(markdown))
+        >= _HEBREW_SYMBOL_SUBSTITUTION_LINE_THRESHOLD
+        or len(_undecoded_character_lines(markdown)) >= _UNDECODED_CHARACTER_LINE_THRESHOLD
+    )
+
+
 def _candidate_regresses(baseline: str, candidate: str) -> bool:
     """Rejects a cleaner-looking candidate that introduces structural loss.
 
@@ -612,10 +650,26 @@ def _candidate_regresses(baseline: str, candidate: str) -> bool:
     narrow: it compares a concrete defect in the candidate with the same
     defect in the native baseline rather than attempting a general quality
     score.
+
+    It protects a text whose letters are right. Against unreadable letters a
+    torn table is the smaller loss: a booklet kept 294 lines of undecoded
+    characters because the good OCR had 40 almost empty rows, of a class list.
     """
+    if _letters_are_damaged(baseline) and not _letters_are_damaged(candidate):
+        return False
     before = len(_mostly_empty_table_rows(baseline))
     after = len(_mostly_empty_table_rows(candidate))
     return after >= before + 5 and after >= 2 * max(1, before)
+
+
+def _rejected_ocr_warning(candidate: str) -> str:
+    """Says that a second reading exists and why it was not used."""
+    return (
+        "The pages were also read from their images, but that reading was not used: "
+        f"it has {len(_mostly_empty_table_rows(candidate))} almost empty table rows, "
+        "a sign of broken tables. Where the text here looks wrong, compare it with "
+        "the original."
+    )
 
 
 def _badness(markdown: str) -> float:
@@ -1069,7 +1123,12 @@ def _strip_page_furniture(pages: dict[int, str]) -> dict[int, str]:
     alone: dict[int, dict[int, int]] = {}
     for number, per_line in edges.items():
         lines = pages[number].splitlines()
-        for i in (per_line[:1] + per_line[-1:]) if per_line else []:
+        places = per_line[:1] + per_line[-1:]
+        # Or one line further in, beside a footer on too few pages to go itself.
+        for outer, inner in ((per_line[:1], per_line[1:2]), (per_line[-1:], per_line[-2:-1])):
+            if outer and len(seen.get(keys[number][outer[0]], ())) >= _FURNITURE_MIN_PAGES:
+                places += inner
+        for i in places:
             if _PAGE_NUMBER_LINE.match(lines[i].strip()):
                 printed = int(re.sub(r"\D", "", lines[i]))
                 alone.setdefault(printed - number, {})[number] = i
@@ -1244,78 +1303,52 @@ def _clean_pdf_reading(
     return markdown, cleaned_pages, repairs
 
 
-_EDGE_PRINTED_NUMBER = re.compile(r"^\W*[0-9]{1,4}\W*$")
+def _undo_collapsed_grids(markdown: str) -> tuple[str, int]:
+    """Writes the rows of every collapsed grid as lines of text, in place.
 
-
-def _drop_pdfium_edge_page_number(text: str) -> str:
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
-    filled = [index for index, line in enumerate(lines) if line.strip()]
-    for index in filled[:2]:
-        if _EDGE_PRINTED_NUMBER.fullmatch(lines[index].strip()):
-            lines[index] = ""
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-
-
-def _alternate_page_is_safer(native: str, candidate: str) -> bool:
-    """Whether plain embedded text beats a demonstrably collapsed layout."""
-    if not _mostly_empty_table_rows(native) or _mostly_empty_table_rows(candidate):
-        return False
-    native_letters = len(re.findall(r"[A-Za-zא-ת]", native))
-    candidate_letters = len(re.findall(r"[A-Za-zא-ת]", candidate))
-    if native_letters >= 100 and candidate_letters < 0.65 * native_letters:
-        return False
-    return not _validate(candidate)[1]
+    Its words are right and in reading order; only the columns are not. The
+    rest of the page, real tables included, is left alone.
+    """
+    out: list[str] = []
+    table: list[str] = []
+    undone = 0
+    for line in [*markdown.split("\n"), None]:
+        if line is not None and line.strip().startswith("|"):
+            table.append(line)
+            continue
+        if table and _mostly_empty_table_rows("\n".join(table)):
+            undone += 1
+            for row in table:
+                if _SEPARATOR_ROW.fullmatch(row.strip()):
+                    continue
+                cells = re.split(r"(?<!\\)\|", row.strip().strip("|"))
+                text = " ".join(" ".join(cell.split()) for cell in cells if cell.strip())
+                out += [part.strip() for part in re.split(r"<br\s*/?>", text.replace("\\|", "|")) if part.strip()]
+        else:
+            out += table
+        table = []
+        if line is not None:
+            out.append(line)
+    return "\n".join(out), undone
 
 
 def _recover_sparse_layout_pages(
-    path: str, markdown: str, pages: list[tuple[int, str]]
+    markdown: str, pages: list[tuple[int, str]]
 ) -> tuple[str, list[tuple[int, str]], list[int]]:
-    """Uses PDFium's plain embedded text only for proven collapsed grids."""
-    targets = {
-        number for number, chunk in pages if _mostly_empty_table_rows(chunk)
-    }
-    if not targets:
-        return markdown, pages, []
-    try:
-        import completeness
-        import pypdfium2
-        from markitdown.converters._pdf_converter import _fix_hebrew_page_text
+    """Undoes collapsed grids, and names the pages that had them.
 
-        document = pypdfium2.PdfDocument(path)
-        try:
-            raw_pages = [page.get_textpage().get_text_range() for page in document]
-        finally:
-            document.close()
-        alternate_pages = completeness._without_furniture(raw_pages)
-    except Exception:
+    Until 2026-12-23 the whole page was replaced by PDFium's reading. For many
+    Hebrew files that gives each line from its last word, and it has no tables.
+    """
+    revised, recovered = [], []
+    for number, chunk in pages:
+        chunk, undone = _undo_collapsed_grids(chunk)
+        revised.append((number, chunk))
+        if undone:
+            recovered.append(number)
+    if not recovered:
         return markdown, pages, []
-
-    vocabulary = _trusted_native_vocabulary(pages)
-    recovered = []
-    revised_pages = []
-    for number, native in pages:
-        if number not in targets or number > len(alternate_pages):
-            revised_pages.append((number, native))
-            continue
-        candidate = _fix_hebrew_page_text(
-            _drop_pdfium_edge_page_number(alternate_pages[number - 1])
-        )
-        candidate = _repair_split_pointed_words_from_ocr(
-            candidate, native, vocabulary
-        )
-        candidate = _tidy_text_layer_bullets(candidate)
-        if not _alternate_page_is_safer(native, candidate):
-            revised_pages.append((number, native))
-            continue
-        revised_pages.append((number, candidate))
-        recovered.append(number)
-    if recovered:
-        note_at = markdown.rfind("\n---\n\n*This document contains")
-        suffix = markdown[note_at:] if note_at >= 0 else ""
-        markdown = "\n\n".join(
-            chunk.strip() for _number, chunk in revised_pages if chunk.strip()
-        ) + suffix
-    return markdown, revised_pages, recovered
+    return _undo_collapsed_grids(markdown)[0], revised, recovered
 
 
 def _table_rows(markdown: str) -> int:
@@ -1485,6 +1518,26 @@ def _learn_fonts_and_reread(
             _pdf_converter.last_page_markdown[:] = ocr_pages
 
 
+def _learn_fonts_from_full_ocr(
+    path: str, text: str, learned: bool, incomplete: set[int]
+) -> tuple[bool, set[int]]:
+    """
+    Learns the fonts again, now that every page has been read from its image.
+    Returns (whether a table was learned, the pages whose text is incomplete).
+
+    The ten pages of the sample may not hold every letter of every font, so a
+    sample that taught something is not enough while `text` is still unreadable.
+    `incomplete` was found on the reading that is replaced here: kept as it was,
+    it forced the OCR's damaged tables on pages whose text layer had become right.
+    """
+    if learned and not _letters_are_damaged(text):
+        return learned, incomplete
+    if not _learn_fonts_and_reread(path, _current_pages()):
+        return learned, incomplete
+    reread = "\n\n".join(chunk for _number, chunk in _TEXT_LAYER_PAGES)
+    return True, _missing_source_pages(path, reread)
+
+
 def _strong_later_ocr_pages(
     native: dict[int, str],
     ocr: dict[int, str],
@@ -1613,6 +1666,7 @@ def _repair(path: str, text: str, ocr_derived: bool) -> tuple[str, list[str], bo
 
 
 _SPARSE_TABLE_SHARE = 1 / 3
+_SEPARATOR_ROW = re.compile(r"(?=.*-)[|\s:\-]+")
 
 
 def _mostly_empty_table_rows(markdown: str) -> list[str]:
@@ -1638,6 +1692,13 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
             and all(count <= 1 for count in filled[1:])
             and sum(count == 0 for count in filled[1:]) >= 2
         ):
+            return True
+        # Every row is complete or wholly blank: nothing stands in a wrong column.
+        if len(raw_cells[0]) >= 2 and all(count in (0, len(row)) for count, row in zip(filled, raw_cells)):
+            return True
+        # One row to fill in under a full row: `number of people | 3 | 4 | 5`
+        # over `handshakes | | |`.
+        if len(raw_cells) == 2 and all(raw_cells[0]) and raw_cells[1][0] and filled[1] == 1:
             return True
         cells = [row for row in raw_cells if any(row)]
         # The rows at the end that hold a label and nothing else.
@@ -1666,7 +1727,7 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
                 rows += sparse
             table, sparse = [], []
             continue
-        if re.fullmatch(r"[|\s:\-]+", stripped) and "-" in stripped:
+        if _SEPARATOR_ROW.fullmatch(stripped):
             continue
         table.append(line)
         cells = stripped.strip("|").split("|")
@@ -1801,6 +1862,18 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
             "Hebrew with English words or numbers were put together in the "
             "wrong order. Please review the output before relying on it."
             + _where(reversed_brackets)
+        )
+
+    turned = _lines_from_last_word(markdown)
+    if turned:
+        needs_confirmation = True
+        example = turned[0].strip()[:80]
+        warnings.append(
+            f"{len(turned)} Hebrew lines begin with the mark that should end them "
+            f"(for example: \"{example}\") -- a sign that lines were written from "
+            "their last word to their first. Please review the output before "
+            "relying on it."
+            + _where(turned)
         )
 
     split_words = _split_pointed_word_lines(markdown)
@@ -2023,15 +2096,52 @@ def _run_worker_subprocess(flag: str, path: str, *extra: str) -> dict:
     If this process is told to stop (the app stops a conversion on timeout
     or when its card is removed), the child is stopped first -- otherwise it
     would carry on converting, with its models in memory, for nobody.
+
+    A crash in native code often depends on where the memory happened to be, so
+    a worker that crashed runs once more. One that was killed (out of memory) or
+    that ended with an error of its own would only do the same again.
     """
+    import signal
+
+    crashes = {-signal.SIGSEGV, -signal.SIGBUS, -signal.SIGABRT}
+    code, stdout = _run_worker_once(flag, path, *extra)
+    if code in crashes:
+        code, stdout = _run_worker_once(flag, path, *extra)
+    if code != 0:
+        raise RuntimeError(f"{flag} worker exited with {code}")
+    return json.loads(stdout)
+
+
+def _run_worker_once(flag: str, path: str, *extra: str) -> tuple[int, bytes]:
+    """(exit code, standard output) of one run of the worker."""
     import signal
     import subprocess
 
-    child = subprocess.Popen(
-        [sys.executable, "-B", os.path.abspath(__file__), flag, path, *extra],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
+    # The worker's own stderr is noise, so its page count has a pipe to itself.
+    options: dict = {}
+    follower = write_end = None
+    if progress.enabled():
+        import threading
+
+        read_end, write_end = os.pipe()
+        options = {
+            "pass_fds": (write_end,),
+            "env": {**os.environ, "MARKITDOWN_PROGRESS_FD": str(write_end)},
+        }
+        follower = threading.Thread(target=progress.follow, args=(read_end,), daemon=True)
+    try:
+        child = subprocess.Popen(
+            [sys.executable, "-B", os.path.abspath(__file__), flag, path, *extra],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            **options,
+        )
+    finally:
+        # Only the worker keeps it open, so that the pipe ends when it does.
+        if write_end is not None:
+            os.close(write_end)
+        if follower is not None:
+            follower.start()
 
     def stop_child(signum, frame):  # type: ignore[no-untyped-def]
         child.kill()
@@ -2043,10 +2153,104 @@ def _run_worker_subprocess(flag: str, path: str, *extra: str) -> dict:
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+    if follower is not None:
+        follower.join(timeout=2)
 
-    if child.returncode != 0:
-        raise RuntimeError(f"{flag} worker exited with {child.returncode}")
-    return json.loads(stdout)
+    return child.returncode, stdout
+
+
+def _count_docling_pages(path: str) -> None:
+    """Worker side: reports every page that leaves docling's last page stage.
+    docling has no callback for this. If its pipeline changes, the bar only
+    stops moving during this step."""
+    if not progress.enabled():
+        return
+    try:
+        import threading
+
+        from docling.pipeline import standard_pdf_pipeline
+
+        total = _page_count(path)
+        stage = standard_pdf_pipeline.ThreadedPipelineStage
+        process, lock, done = stage._process_batch, threading.Lock(), [0]
+
+        def counted(self, batch):  # type: ignore[no-untyped-def]
+            result = process(self, batch)
+            if self.name == "assemble" and result:
+                with lock:
+                    done[0] += len(result)
+                    progress.update(done[0], total)
+            return result
+
+        stage._process_batch = counted
+        progress.update(0, total)
+    except Exception:
+        pass
+
+
+def _count_text_pages(path: str) -> None:
+    """Reports every page that markitdown's PDF converter begins. Its loop calls
+    `_stand_page_upright` first for each page; hooking in there leaves the
+    vendored package, and with it the built runtime, unchanged."""
+    if not progress.enabled() or not path.lower().endswith(".pdf"):
+        return
+    try:
+        from markitdown.converters import _pdf_converter
+
+        progress.start("text", _page_count(path))
+        upright = _pdf_converter._stand_page_upright
+        if hasattr(upright, "__wrapped__"):
+            return
+
+        def counted(pdf, page):  # type: ignore[no-untyped-def]
+            progress.update(page.page_number - 1)
+            return upright(pdf, page)
+
+        counted.__wrapped__ = upright
+        _pdf_converter._stand_page_upright = counted
+    except Exception:
+        pass
+
+
+def _page_count(path: str) -> int:
+    import pypdfium2
+
+    document = pypdfium2.PdfDocument(path)
+    try:
+        return len(document)
+    finally:
+        document.close()
+
+
+def _make_opencv_resize_safe() -> None:
+    """
+    Worker side: gives every image that `cv2.resize` reads some room behind it.
+
+    OpenCV 5.0.0 on Apple silicon (its KleidiCV part) reads a byte or more past
+    the end of images of certain sizes, such as 337 x 1185 made 160 x 1184. It
+    crashes only when the image ends exactly where its memory does, so the same
+    file was converted on one run and lost on the next. The pixels are the same.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return
+    resize = cv2.resize
+    if hasattr(resize, "__wrapped__"):
+        return
+
+    def safe_resize(src, *args, **kwargs):
+        if isinstance(src, np.ndarray) and src.ndim >= 2 and src.size:
+            row = src[0].nbytes
+            # At least 64 bytes, the longest step of a vector instruction.
+            room = np.zeros((src.shape[0] + 64 // row + 1, *src.shape[1:]), src.dtype)
+            room[: src.shape[0]] = src
+            src = room[: src.shape[0]]
+        return resize(src, *args, **kwargs)
+
+    safe_resize.__wrapped__ = resize
+    cv2.resize = safe_resize
 
 
 def _exit_when_parent_dies() -> None:
@@ -2095,6 +2299,7 @@ def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
     "layers": [hidden text, ...]} (see ocr_pages.read_pdf).
     Any failure is a non-zero exit."""
     _exit_when_parent_dies()
+    _make_opencv_resize_safe()
     try:
         import indra_ocr
         import ocr_pages
@@ -2430,6 +2635,7 @@ def _read_indra_pages(path: str, page_numbers: list[int]) -> tuple[list[tuple[in
     """Reads only `page_numbers`; used for cheap diagnosis before full OCR."""
     if not page_numbers:
         return [], set()
+    progress.start("sample", len(page_numbers))
     try:
         reading = _run_worker_subprocess(
             _INDRA_WORKER_FLAG, path, ",".join(map(str, page_numbers))
@@ -2453,6 +2659,8 @@ def _read_with_indra(path: str) -> str | None:
     if importlib.util.find_spec("indra_ocr") is None or _locate_indra_model_dir() is None:
         return None
     try:
+        if progress.enabled():
+            progress.start("ocr", _page_count(path))
         reading = _run_worker_subprocess(_INDRA_WORKER_FLAG, path)
     except Exception:
         return None
@@ -2478,6 +2686,7 @@ def _docling_worker(path: str) -> int:
     """Child-process side of `_convert_via_docling_subprocess`: converts
     `path` and prints {"markdown": ...}. Any failure is a non-zero exit."""
     _exit_when_parent_dies()
+    _make_opencv_resize_safe()
 
     try:
         markdown = _convert_via_docling(path)
@@ -2544,6 +2753,7 @@ def _convert_via_docling(path: str) -> str:
     # should ever reach the real stdout.
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         converter = DocumentConverter()
+        _count_docling_pages(path)
         result = converter.convert(path)
         markdown = result.document.export_to_markdown()
 
@@ -2734,6 +2944,7 @@ def _run_markitdown(path: str) -> str | None:
         print(f"Failed to import markitdown: {exc}", file=sys.stderr)
         return None
 
+    _count_text_pages(path)
     try:
         md = MarkItDown()
         charset = (
@@ -2969,16 +3180,23 @@ def main() -> int:
     # own text layer: docling produced it, and the sample of the text layer
     # (up to `_HEBREW_SAMPLE_MAX` pages) found next to no letters.
     ocr_derived = False
-    pdfium_recovered: set[int] = set()
+    undone_grids: set[int] = set()
 
     use_docling = False
+    docling_failed = False
     alpha_count = 0
     if path.lower().endswith(".pdf"):
         hebrew_count, alpha_count = _sample_pdf_letters(path)
         hebrew_fraction = hebrew_count / alpha_count if alpha_count else 0.0
         use_docling = hebrew_fraction < _HEBREW_FRACTION_THRESHOLD
+        if progress.enabled():
+            try:
+                progress.begin(_page_count(path), layout=use_docling)
+            except Exception:
+                pass  # unreadable: the conversion below says so
 
     if use_docling:
+        progress.start("layout")
         try:
             text = _convert_via_docling_subprocess(path)
             route.append("docling")
@@ -2988,10 +3206,10 @@ def main() -> int:
             # native crash in its worker process, whatever) -- fall back to
             # markitdown below
             # rather than breaking a conversion that used to work. Not
-            # treated as fatal, and deliberately not logged: only a total
-            # failure (both engines) is worth telling the user about, via
-            # the stderr message `_run_markitdown` prints if it also fails.
+            # fatal, but not silent either: markitdown reads such layouts
+            # worse (reversed captions, mixed columns), so the result says so.
             text = None
+            docling_failed = True
 
     xml_warnings: list[str] = []
     if path.lower().endswith(".xml"):
@@ -3024,10 +3242,10 @@ def main() -> int:
         )
         _TEXT_LAYER_PAGES[:] = cleaned_pages
         text, recovered_pages, recovered = _recover_sparse_layout_pages(
-            path, text, list(_TEXT_LAYER_PAGES)
+            text, list(_TEXT_LAYER_PAGES)
         )
         _TEXT_LAYER_PAGES[:] = recovered_pages
-        pdfium_recovered.update(recovered)
+        undone_grids.update(recovered)
 
     warnings, needs_confirmation = _validate(text, ocr_derived=ocr_derived)
     if xml_warnings:
@@ -3035,6 +3253,8 @@ def main() -> int:
         warnings = xml_warnings + warnings
         needs_confirmation = True
     quality_model: tuple[Counter, int] | None = None
+    # Stay so for a PDF that is not sampled below: one that is not Hebrew.
+    sampled_damage = False
     sampled_fonts = False
 
     if (
@@ -3042,7 +3262,11 @@ def main() -> int:
         and path.lower().endswith(".pdf")
         and not ocr_derived
     ):
+        progress.expect_repair(len(_REPAIR_ATTEMPTS))
         text, warnings, needs_confirmation, repair = _repair(path, text, ocr_derived)
+        progress.drop("text")  # the attempts that were not needed
+        if not needs_confirmation:
+            progress.drop("ocr")
         text = _normalize_stretched_spaces(text)
         if _TEXT_LAYER_PAGES:
             _TEXT_LAYER_PAGES[:] = [
@@ -3054,10 +3278,10 @@ def main() -> int:
         )
         _TEXT_LAYER_PAGES[:] = cleaned_pages
         text, recovered_pages, recovered = _recover_sparse_layout_pages(
-            path, text, list(_TEXT_LAYER_PAGES)
+            text, list(_TEXT_LAYER_PAGES)
         )
         _TEXT_LAYER_PAGES[:] = recovered_pages
-        pdfium_recovered.update(recovered)
+        undone_grids.update(recovered)
         warnings, needs_confirmation = _validate(text, ocr_derived=False)
         if repair:
             route.append("repair")
@@ -3099,10 +3323,10 @@ def main() -> int:
             )
             _TEXT_LAYER_PAGES[:] = cleaned_pages
             text, recovered_pages, recovered = _recover_sparse_layout_pages(
-                path, text, list(_TEXT_LAYER_PAGES)
+                text, list(_TEXT_LAYER_PAGES)
             )
             _TEXT_LAYER_PAGES[:] = recovered_pages
-            pdfium_recovered.update(recovered)
+            undone_grids.update(recovered)
             warnings, needs_confirmation = _validate(text, ocr_derived=False)
             warnings.insert(
                 0,
@@ -3111,6 +3335,9 @@ def main() -> int:
             )
         if sampled_damage:
             needs_confirmation = True
+
+    progress.finish()
+    progress.drop("sample")  # not taken for every PDF
 
     # Completeness is an independent reading of the source. Run it before the
     # OCR decision as well as for the final report: previously it ran only at
@@ -3141,8 +3368,10 @@ def main() -> int:
             # learning from the full OCR can fit that OCR's own errors and make
             # a healthy text layer look damaged.
             learned_fonts = sampled_fonts
-            if sampled_damage and not learned_fonts:
-                learned_fonts = _learn_fonts_and_reread(path, _current_pages())
+            if sampled_damage:
+                learned_fonts, completeness_ocr_pages = _learn_fonts_from_full_ocr(
+                    path, text, learned_fonts, completeness_ocr_pages
+                )
             if learned_fonts and "font-learning" not in route:
                 route.append("font-learning")
             merged = _merge_text_layer_and_ocr(
@@ -3183,6 +3412,9 @@ def main() -> int:
             )
             ocr_warnings, ocr_needs = _validate(ocr_text)
             regresses = not ocr_derived and _candidate_regresses(text, ocr_text)
+            if regresses:
+                route.append("indra-rejected")
+                warnings.append(_rejected_ocr_warning(ocr_text))
             if not regresses and (
                 not ocr_needs
                 or (not ocr_derived and _badness(ocr_text) < _badness(text))
@@ -3223,6 +3455,8 @@ def main() -> int:
                     "the result before relying on it.",
                 )
 
+    progress.finish()
+    progress.drop("ocr")
     if path.lower().endswith(".pdf"):
         filename_words = set(
             _HEBREW_WORD.findall(os.path.splitext(os.path.basename(path))[0])
@@ -3242,16 +3476,15 @@ def main() -> int:
             # An extra: a finished conversion must not fail over it.
             warnings.append("Links and code blocks could not be restored from this PDF.")
 
-    if pdfium_recovered:
-        if "pdfium-layout" not in route:
-            route.append("pdfium-layout")
+    if undone_grids:
+        if "grids-undone" not in route:
+            route.append("grids-undone")
         warnings.insert(
             0,
-            "Collapsed layout grids were replaced with the PDF's alternate "
-            "embedded-text reading on "
-            + _format_pages(sorted(pdfium_recovered))
-            + "; the wording is preserved, but those grids are flattened to "
-            "plain text.",
+            "Text that stood in a broken grid was written as plain lines on "
+            + _format_pages(sorted(undone_grids))
+            + "; the wording is preserved, but if it was a table, its columns are "
+            "gone. Compare with the original.",
         )
 
     helpers = _read_helpers(path, helper_names) if path.lower().endswith(".pdf") else []
@@ -3279,6 +3512,15 @@ def main() -> int:
     if missing_warning:
         warnings.insert(0, missing_warning)
         needs_confirmation = True
+    if docling_failed:
+        route.append("docling-failed")
+        needs_confirmation = True
+        warnings.insert(
+            0,
+            "The layout engine failed on this file, so a simpler engine read it. "
+            "Columns, captions and tables may be out of order. Converting the "
+            "file again may help.",
+        )
 
     _record_diagnostics(
         path,

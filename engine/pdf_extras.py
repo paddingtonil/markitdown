@@ -18,6 +18,8 @@ import re
 import statistics
 import unicodedata
 
+import progress
+
 _MONOSPACE_FONT = re.compile(
     r"mono(?!type)|courier|consol|menlo|monaco|inconsolata|sourcecode|firacode",
     re.IGNORECASE,
@@ -332,7 +334,7 @@ def restore(path: str, markdown: str) -> str:
     pages: list[list[dict]] = []
     links: list[tuple[str, str, str]] = []
     with pdfplumber.open(path) as pdf:
-        for number, page in enumerate(pdf.pages):
+        for number, page in enumerate(progress.track("links", pdf.pages)):
             lines = page.extract_text_lines(return_chars=True)
             top, bottom = page.height * _MARGIN_SHARE, page.height * (1 - _MARGIN_SHARE)
             pages.append(

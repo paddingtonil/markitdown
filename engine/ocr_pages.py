@@ -23,6 +23,7 @@ import re
 import statistics
 
 import ocr_tables
+import progress
 import second_reading
 
 # Character-weighted line confidence: 0.81 or more on every correctly read
@@ -323,8 +324,9 @@ def read_pdf(
         if page_numbers is not None
         else list(range(len(document)))
     )
+    progress.update(0, len(selected))
     try:
-        for index in selected:
+        for done, index in enumerate(selected, start=1):
             try:
                 layers.append(document[index].get_textpage().get_text_range())
             except Exception:
@@ -336,6 +338,7 @@ def read_pdf(
             pages.append(markdown)
             if unsure:
                 doubtful.add(index + 1)
+            progress.update(done, len(selected))
         # A sample is not a page-aligned second reading of the whole PDF.
         # Its hidden text is returned for display-font repair, but the
         # full-document lost-page retry below must not index it by PDF page.

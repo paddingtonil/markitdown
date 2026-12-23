@@ -15,7 +15,7 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 APP_NAME="MarkItDown"
 BUNDLE_ID="com.local.markitdown"
 EXECUTABLE_NAME="MarkItDownMac"
-SHORT_VERSION="0.2.0"
+SHORT_VERSION="0.3.0"
 
 # Build identification, so the installed app can be matched to a build: the build
 # number is the commit count (shown by Finder as "Version 0.2.0 (N)") and the
@@ -63,6 +63,7 @@ cp "$BUILT_EXECUTABLE" "$MACOS_DIR/$EXECUTABLE_NAME"
 # source has another date, and then recompiles it at every launch.
 cp -RLp "$BUILD_DIR/python-runtime" "$RESOURCES_DIR/python-runtime"
 cp "$PROJECT_ROOT/engine/convert_driver.py" "$RESOURCES_DIR/convert_driver.py"
+cp "$PROJECT_ROOT/engine/progress.py" "$RESOURCES_DIR/progress.py"
 cp "$PROJECT_ROOT/engine/web_import.py" "$RESOURCES_DIR/web_import.py"
 cp "$PROJECT_ROOT/engine/diagnostics.py" "$RESOURCES_DIR/diagnostics.py"
 cp "$PROJECT_ROOT/engine/completeness.py" "$RESOURCES_DIR/completeness.py"
