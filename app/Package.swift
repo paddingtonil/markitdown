@@ -11,7 +11,6 @@ let package = Package(
             name: "MarkItDownMac",
             path: "Sources/MarkItDownMac",
             resources: [
-                .copy("Resources/Fonts"),
                 .copy("Resources/Icon")
             ]
         )

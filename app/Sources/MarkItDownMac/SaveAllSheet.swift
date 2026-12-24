@@ -45,32 +45,33 @@ struct SaveAllSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text(title)
-                .font(.caprasimo(22))
-                .foregroundStyle(DS.Color.text)
-
-            pathRow
-
-            mergeOptions
-
-            ScrollView {
-                summary
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        SheetLayout(title: title, height: 460) {
+            FormRow(label: "Save to") {
+                FolderField(path: destinationPath, choose: chooseDestination)
             }
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .buttonStyle(SecondaryPillButtonStyle())
-                Button("Save") { save() }
-                    .buttonStyle(PrimaryPillButtonStyle())
-                    .disabled(doneFiles.isEmpty)
+            FormRow(label: "Files") {
+                Toggle("Merge into one document", isOn: $mergeIntoOne)
+                    .toggleStyle(MarginToggleStyle())
+                if mergeIntoOne {
+                    HStack(spacing: DS.Space.s) {
+                        MarginTextField(placeholder: "Merged", text: $mergedName, label: "File name")
+                        Text(".md").font(DS.TextStyle.body).foregroundStyle(DS.Color.textSecondary)
+                    }
+                }
             }
+            FormRow(label: "Will save") { summary }
+            if !pendingOrFailedFiles.isEmpty {
+                FormRow(label: "Skipped") { skipped }
+            }
+        } buttons: {
+            Button("Cancel") { dismiss() }
+                .buttonStyle(.margin())
+                .keyboardShortcut(.cancelAction)
+            Button("Save") { save() }
+                .buttonStyle(.margin(.primary))
+                .keyboardShortcut(.defaultAction)
+                .disabled(doneFiles.isEmpty)
         }
-        .padding(24)
-        .frame(width: 480, height: 420)
-        .background(Color.white)
         .onAppear {
             destinationPath = settings.defaultSaveLocationPath
         }
@@ -83,92 +84,50 @@ struct SaveAllSheet: View {
         return "Save \(doneFiles.count) Markdown file\(doneFiles.count == 1 ? "" : "s")"
     }
 
-    private var pathRow: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "folder.fill")
-                    .foregroundStyle(DS.Color.accent)
-                Text(destinationPath)
-                    .font(.system(size: 13))
-                    .foregroundStyle(DS.Color.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(Capsule().fill(DS.Color.neutral100))
-
-            Button("Choose…") { chooseDestination() }
-                .buttonStyle(SecondaryPillButtonStyle())
-        }
-    }
-
-    private var mergeOptions: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle("Merge into one document", isOn: $mergeIntoOne)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 13))
-                .foregroundStyle(DS.Color.text)
-
-            if mergeIntoOne {
-                HStack(spacing: 8) {
-                    Text("File name")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.Color.neutral700)
-                    TextField("Merged", text: $mergedName)
-                        .textFieldStyle(.roundedBorder)
-                    Text(".md")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.Color.neutral700)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     private var summary: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
             if doneFiles.isEmpty {
-                Text("No converted files are ready to save yet.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.neutral700)
-            } else if mergeIntoOne {
-                Text("Will save \(mergedFilename), in this order:")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(DS.Color.neutral700)
-                ForEach(doneFiles) { file in
-                    Text("• \(file.displayName)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.Color.neutral700)
-                }
+                Hint("No converted files are ready to save yet.")
             } else {
-                Text("Will save:")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(DS.Color.neutral700)
-                ForEach(doneFiles) { file in
-                    Text("• \(filenames[file.id] ?? file.suggestedMarkdownFilename)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.Color.neutral700)
+                if mergeIntoOne {
+                    Text("\(DroppedFile.isolated(mergedFilename)), in this order:").font(DS.TextStyle.bodyStrong)
                 }
-            }
-
-            ForEach(pendingOrFailedFiles) { file in
-                Text(skipReasonText(for: file))
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.accent700)
+                ForEach(doneFiles) { file in
+                    Text(mergeIntoOne ? file.displayName : filenames[file.id] ?? file.suggestedMarkdownFilename)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
+        .font(DS.TextStyle.body)
+        .foregroundStyle(DS.Color.textPrimary)
+        .frame(minHeight: DS.Size.control)
+    }
+
+    private var skipped: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s) {
+            ForEach(pendingOrFailedFiles) { file in
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.s) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .frame(width: DS.Size.icon)
+                        .accessibilityHidden(true)
+                    Text(skipReasonText(for: file)).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .font(DS.TextStyle.body)
+        .foregroundStyle(DS.Color.textPrimary)
+        .frame(minHeight: DS.Size.control)
     }
 
     private func skipReasonText(for file: DroppedFile) -> String {
+        let name = DroppedFile.isolated(file.displayName)
         switch file.status {
         case .converting, .pending:
-            return "\(file.displayName) is still converting and will be skipped."
+            return "\(name) is still converting and will be skipped."
         case .failed:
-            return "\(file.displayName) failed to convert and will be skipped."
+            return "\(name) failed to convert and will be skipped."
         case .needsReview:
-            return "\(file.displayName) needs review before it can be saved -- see its card."
+            return "\(name) needs review before it can be saved. See its row."
         case .done:
             return ""
         }

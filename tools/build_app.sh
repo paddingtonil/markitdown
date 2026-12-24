@@ -40,7 +40,7 @@ if [[ ! -x "$BUILT_EXECUTABLE" ]]; then
     exit 1
 fi
 
-# SPM resources (currently just the bundled Caprasimo font) land in a
+# SPM resources (currently just the app icon) land in a
 # generated <target>_<module>.bundle next to the executable.
 SWIFT_RESOURCE_BUNDLE="$SWIFT_BIN_DIR/${EXECUTABLE_NAME}_${EXECUTABLE_NAME}.bundle"
 if [[ ! -d "$SWIFT_RESOURCE_BUNDLE" ]]; then
@@ -98,7 +98,7 @@ else
     echo "WARNING: $BUILD_DIR/indra-models is missing; the app will not be able to OCR scanned Hebrew." >&2
 fi
 
-# Bundle SPM resources (the Caprasimo display font, app icon source)
+# Bundle SPM resources (the app icon source)
 # alongside the executable so Bundle.module resolves inside the
 # packaged .app too.
 cp -R "$SWIFT_RESOURCE_BUNDLE" "$RESOURCES_DIR/$(basename "$SWIFT_RESOURCE_BUNDLE")"

@@ -1,55 +1,23 @@
 import SwiftUI
 
-/// The one look every title-bar button shares: icon plus title, same font,
-/// same height. `prominent` marks the single main action (accent fill);
-/// everything else gets the quiet neutral fill.
-struct ToolbarPillButtonStyle: ButtonStyle {
-    var prominent = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        Pill(configuration: configuration, prominent: prominent)
-    }
-
-    /// A separate view because only a view can read `isEnabled`.
-    private struct Pill: View {
-        @Environment(\.isEnabled) private var isEnabled
-        let configuration: Configuration
-        let prominent: Bool
-
-        var body: some View {
-            configuration.label
-                .labelStyle(.titleAndIcon)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(prominent ? Color.white : DS.Color.neutral800)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 12)
-                .frame(height: 28)
-                .background(Capsule().fill(prominent ? DS.Color.accent700 : DS.Color.neutral100))
-                .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
-                .contentShape(Capsule())
-        }
-    }
-}
-
 /// The file count on the leading side of the title bar. Plain text with no
 /// fill, so it doesn't read as one more button.
 struct FileCountLabel: View {
     let files: [DroppedFile]
 
     var body: some View {
-        Label(summary, systemImage: "doc.on.doc")
-            .labelStyle(.titleAndIcon)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(DS.Color.text)
+        Text(summary)
+            .font(DS.TextStyle.bodyStrong)
+            .foregroundStyle(DS.Color.textPrimary)
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 8)
     }
 
-    /// The words shown next to the icon: the total, then only what keeps a
-    /// file out of "Save all". A fully converted list reads just "5 files".
+    /// The total, then only what keeps a file out of "Save all". A fully
+    /// converted list reads just "5 files".
     var summary: String {
+        if files.isEmpty { return "No files yet" }
         var inProgress = 0, toReview = 0, failed = 0
         for file in files {
             switch file.status {
@@ -68,9 +36,21 @@ struct FileCountLabel: View {
     }
 }
 
+/// Pushes what follows to the far end of the title bar. With the window title
+/// hidden, nothing else holds that space and the buttons sit beside the count.
+struct TitleBarSpacer: ToolbarContent {
+    var body: some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+        } else {
+            ToolbarItem(placement: .primaryAction) { Spacer() }
+        }
+    }
+}
+
 extension ToolbarContent {
     /// macOS 26 and later draw a shared glass capsule behind toolbar items,
-    /// which would put a second shape around our own pills.
+    /// which would put a second shape around our own buttons.
     @ToolbarContentBuilder
     func withoutSystemBackground() -> some ToolbarContent {
         if #available(macOS 26.0, *) {

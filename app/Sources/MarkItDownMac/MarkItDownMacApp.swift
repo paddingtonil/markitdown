@@ -70,10 +70,6 @@ struct MarkItDownMacApp: App {
 
     static let mainWindowID = "main"
 
-    init() {
-        DS.registerFonts()
-    }
-
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
             ContentView()

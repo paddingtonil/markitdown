@@ -319,50 +319,46 @@ final class ConversionViewModel: ObservableObject {
 struct ContentView: View {
     @EnvironmentObject private var viewModel: ConversionViewModel
     @EnvironmentObject private var settings: AppSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showClearConfirmation = false
+    @State private var isErrorDismissed = false
 
     var body: some View {
         ZStack {
-            DS.Color.bg
+            DS.Color.backgroundWindow
 
             VStack(spacing: 0) {
-                if let message = viewModel.serviceUnavailableMessage {
-                    Text(message)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DS.Color.accent900)
+                StrongLine()
+
+                if let message = viewModel.serviceUnavailableMessage, !isErrorDismissed {
+                    ErrorBanner(message: message) {
+                        withAnimation(DS.Motion.standard(reduceMotion: reduceMotion)) {
+                            isErrorDismissed = true
+                        }
+                    }
                 }
 
                 Group {
                     if viewModel.files.isEmpty {
                         EmptyStateView(
+                            isReady: viewModel.serviceUnavailableMessage == nil,
                             onChooseFile: chooseFile,
                             onImportWebsite: { viewModel.showWebImportSheet = true }
                         )
                     } else {
-                        FileStreamView(onChooseFile: chooseFile)
+                        FileStreamView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            // Whole-window drop feedback: a subtle accent-tinted border/
-            // overlay while a drag is over the window. The design doesn't
-            // specify an exact hover treatment, so this is a light,
-            // unobtrusive cue rather than a dedicated drop-zone rectangle.
+            // The whole window accepts drops, so the cue covers all of it.
             if viewModel.isDropTargeted {
-                RoundedRectangle(cornerRadius: 0)
-                    .fill(DS.Color.accent.opacity(0.05))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 0)
-                            .strokeBorder(DS.Color.accent, lineWidth: 3)
-                    )
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea()
+                DropHighlight()
+                    .transition(.opacity)
             }
         }
+        .animation(DS.Motion.fast(reduceMotion: reduceMotion), value: viewModel.isDropTargeted)
         .frame(minWidth: 760, minHeight: 560)
         // The whole window is the drop target, per the design principle
         // ("no dedicated drop zone rectangle") — attached at the root,
@@ -370,48 +366,37 @@ struct ContentView: View {
         .onDrop(of: [UTType.fileURL], isTargeted: $viewModel.isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
-        .toolbarBackground(DS.Color.neutral200, for: .windowToolbar)
+        .toolbarBackground(DS.Color.backgroundWindow, for: .windowToolbar)
         .toolbarBackground(.visible, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                if !viewModel.files.isEmpty {
-                    FileCountLabel(files: viewModel.files)
-                }
+                FileCountLabel(files: viewModel.files)
             }
             .withoutSystemBackground()
 
-            // One item holding all the buttons, so their order and spacing
-            // are ours. Settings is last so it stays put when the other two
-            // appear.
+            TitleBarSpacer()
+
+            // One item holding all the buttons, so their order and spacing are ours.
             ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 8) {
-                    if !viewModel.files.isEmpty {
-                        Button {
-                            viewModel.showSaveAllSheet = true
-                        } label: {
-                            Label("Save all", systemImage: "square.and.arrow.down")
-                        }
-                        .buttonStyle(ToolbarPillButtonStyle(prominent: true))
-                        .disabled(viewModel.doneFiles.isEmpty)
-                        .help("Save all converted files")
-
-                        Button {
-                            showClearConfirmation = true
-                        } label: {
-                            Label("Clear history", systemImage: "trash")
-                        }
-                        .buttonStyle(ToolbarPillButtonStyle())
-                        .help("Remove all files from the list")
-                    }
-
+                HStack(spacing: DS.Space.s) {
                     Button {
-                        openSettings()
+                        viewModel.showSaveAllSheet = true
                     } label: {
-                        Label("Settings", systemImage: "gearshape")
+                        Label("Save all", systemImage: "square.and.arrow.down")
+                            .labelStyle(.titleAndIcon)
                     }
-                    .buttonStyle(ToolbarPillButtonStyle())
-                    .help("Open Settings")
+                    .buttonStyle(.margin(.primary))
+                    .disabled(viewModel.doneFiles.isEmpty)
+                    .help("Save all converted files")
+
+                    IconButton(label: "Clear history", symbol: "trash") {
+                        showClearConfirmation = true
+                    }
+                    .disabled(viewModel.files.isEmpty)
+
+                    IconButton(label: "Settings", symbol: "gearshape") { openSettings() }
                 }
+                .padding(.trailing, DS.Space.s)
             }
             .withoutSystemBackground()
         }
@@ -505,42 +490,71 @@ private final class DroppedURLs: @unchecked Sendable {
     }
 }
 
-/// The file-queue state: a scrollable single column of cards, generous
-/// padding, plus a "drop more files" strip reinforcing that the whole
-/// window (not just this strip) accepts drops.
+/// The files, one row each, on a single sheet with the margin running down it.
 private struct FileStreamView: View {
     @EnvironmentObject private var viewModel: ConversionViewModel
-    let onChooseFile: () -> Void
 
     var body: some View {
-        GeometryReader { proxy in
-            let horizontalPadding = min(max(proxy.size.width * 0.08, 24), 64)
-
-            ScrollView {
-                VStack(spacing: 16) {
-                    ForEach(viewModel.files) { file in
-                        FileCardView(file: file)
-                    }
-
-                    dropMoreStrip
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(viewModel.files) { file in
+                    FileCardView(file: file)
                 }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.top, 28)
-                .padding(.bottom, 40)
+
+                Text("+ Drop more files anywhere")
+                    .font(DS.TextStyle.bodyStrong)
+                    .foregroundStyle(DS.Color.textSecondary)
+                    .padding(.vertical, DS.Space.m)
+                    .padding(.leading, DS.Size.margin + DS.Space.l)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .marginColumn()
     }
+}
 
-    private var dropMoreStrip: some View {
-        Text("+ Drop more files anywhere")
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(DS.Color.accent700)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(
-                Capsule()
-                    .strokeBorder(DS.Color.neutral300, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-            )
-            .padding(.top, 4)
+/// Covers the window while files are dragged over it.
+private struct DropHighlight: View {
+    var body: some View {
+        ZStack {
+            DS.Color.backgroundControlHover
+            RoundedRectangle(cornerRadius: DS.Radius.panel)
+                .strokeBorder(DS.Color.borderStrong,
+                              style: StrokeStyle(lineWidth: DS.Stroke.focus, dash: [DS.Space.s, DS.Space.s]))
+                .padding(DS.Space.l)
+            VStack(spacing: DS.Space.m) {
+                Image(systemName: "square.and.arrow.down").font(.system(size: 22, weight: .medium))
+                Text("Drop to convert").font(DS.TextStyle.title)
+            }
+            .foregroundStyle(DS.Color.textPrimary)
+        }
+        .allowsHitTesting(false)
+        .onAppear { announce("Drop to convert") }
+    }
+}
+
+/// A problem with the app itself, above the files.
+private struct ErrorBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            MarginCell(style: DS.Status.failed, label: "Error") { EmptyView() }
+            HStack(alignment: .top, spacing: DS.Space.m) {
+                Text(message)
+                    .font(DS.TextStyle.body)
+                    .foregroundStyle(DS.Color.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: DS.Size.controlSmall, alignment: .leading)
+                IconButton(label: "Dismiss error", symbol: "xmark", small: true, action: dismiss)
+            }
+            .padding(.vertical, DS.Space.m)
+            .padding(.horizontal, DS.Space.l)
+        }
+        .marginColumn(DS.Status.failed.background)
+        .bottomDivider()
+        .onAppear { announce(message) }
     }
 }

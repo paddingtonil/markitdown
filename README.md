@@ -425,6 +425,15 @@ To see what needs work: `python engine/diagnostics.py summary [--days N]` prints
 - A second real-world Hebrew PDF (a 39-page math worksheet booklet, compiled from mixed sources/fonts) surfaced the font-encoding swap bug and a case where the two RTL bugs compound on the same line, described above. Regression-tested against the *first* Hebrew PDF after each fix (an automated scan of both full documents for Hebrew orthography-rule violations, not just eyeballing a few lines) to make sure fixing one document's bug didn't silently break the other's already-correct text — this caught two real regressions during development before they shipped.
 - **Hybrid docling routing** (see above) was verified with a full `FORCE_REBUILD=1 ./tools/build_app.sh`, then: (1) all three real Hebrew PDFs used to develop the RTL fixes were re-run through the built app's bundled `convert_driver.py` and scored for orthography-rule violations — all three matched their known counts exactly (40 / 0 / 6), confirming Hebrew routing and output are unaffected; (2) three real English travel-guide PDFs (a nested-two-column table of contents, a 128-page guidebook with a page the whitespace-gutter heuristic couldn't split at all, and a 76-page fully scanned travel planner) were converted end-to-end and spot-checked against the actual source content — all read correctly, including the OCR path recovering ~223,000 characters of mostly-clean text from a document that previously yielded nothing; (3) offline operation was verified by running a built-app conversion with the network proxy pointed at an unreachable address (succeeds immediately, doesn't hang or error) and by polling `lsof -p <pid> -i` on the Python process during a live conversion (no connections observed); (4) a `.html` conversion confirmed the non-PDF `MarkItDown().convert()` path is unaffected. One real bug was caught and fixed during this testing: an initial fixed 5-page Hebrew-fraction sample landed entirely on a structurally text-sparse stretch of the math-worksheet PDF (image-based numerals, near-empty pages) and scored 0% Hebrew, misrouting a Hebrew document to `docling` — fixed by making the sample adaptive (widens until it collects a minimum amount of alphabetic signal, capped for speed). A second bug — a `docling` internal component (`docling_ibm_models`' table-matching post-processor) logging WARNINGs to stdout rather than stderr, corrupting this driver's JSON output — was also caught and fixed by redirecting both stdout and stderr (not just stderr) for the duration of the `docling` call.
 
+## Interface design: Margin
+
+Every file is one row. A fixed 148 pt margin holds its state, the percentage while it converts, and the pages to check; the row beside it holds the name, the actions and every note in full. Sheets and Settings use the same margin for their labels.
+
+- **Colour carries one meaning each.** Yellow is only "needs review", red is only a failure or an error. Success is grey on purpose, so that the two stand out. States also differ by symbol and label, so they separate without colour.
+- **Tokens.** `DesignSystem.swift` has raw values and, above them, names by role, each with a light and a dark value. Views use the role names only. Fixed English headings use the system serif; it has no Hebrew, so file names and document text never do.
+- **Pages in the margin are read from the note text** (`ConversionNotes.swift`), because the engine sends them only there, in the wording of `_format_pages`. Change that wording and `tests/conversion_notes_test.sh` together. Only content warnings put pages in the margin, and they stay after "Use Anyway".
+- **Mixed directions.** A file name is one `Text`, so shortening it in the middle keeps the extension. Inside an English sentence it is wrapped in isolation marks (`DroppedFile.isolated`): without them a Hebrew name at the start turned the whole sentence around. The preview is an `NSTextView`, because SwiftUI's `Text` aligns every paragraph to the same side.
+
 ## Project layout
 
 ```
@@ -436,13 +445,15 @@ markitdown/
     Sources/MarkItDownMac/
       MarkItDownMacApp.swift         @main App / WindowGroup
       ContentView.swift              drop target, file stream, view model
-      FileCardView.swift             one card per file (converted / needs review / failed ...)
+      FileCardView.swift             one row per file (converted / needs review / failed ...)
+      ConversionNotes.swift          the engine's notes: content or layout, and the pages they name
       SaveAllSheet.swift, SettingsView.swift, EmptyStateView.swift
       ConversionService.swift        subprocess bridge to the bundled Python + driver (JSON contract)
       ConversionProgress.swift       one progress report, its wording, and the stderr filter
       DroppedFile.swift              per-file model (id, url, status incl. .needsReview)
-      QueuePersistence.swift, AppSettings.swift, DesignSystem.swift
-      Resources/                     Caprasimo font, app icon
+      QueuePersistence.swift, AppSettings.swift
+      DesignSystem.swift, DesignComponents.swift   design tokens; shared controls and layouts
+      Resources/                     app icon
   engine/                        the conversion engine (Python)
     diagnostics.py                 local content-free problem log + `summary` CLI
     web_import.py                  CLI: `python web_import.py --out DIR ...` -> JSON report; website/sitemap -> .md files
@@ -472,6 +483,7 @@ markitdown/
 - **Squared paper and graphs.** Their lines are read as tables with next to nothing in them. `_recover_sparse_layout_pages`, until then used on the text layer only, now writes them as lines in an OCR reading too, but only after that reading was chosen: torn tables still count against an OCR that competes with a sound text.
 - **Stacked fractions** (`engine/ocr_fractions.py`). Indra reads one line at a time and a stacked fraction is two high: ¼ came out as `-` or as nothing, and 4½ as 42, with high confidence. Enlarging the page did not help, but a number cut out alone is read right. So the bars with a digit above and below are found on the page image, the two numbers are read apart, and on a copy of the page only the upper number is left, moved down to the level of the line. That makes an ordinary line, and the number read there is replaced by `1/4` before the layout is worked out. Measured on a 96-page maths workbook of 72 dpi screenshots: 158 fractions written, every number right against the page images, where nearly all had been lost. What it took:
   - Two levels of ink. A bar one pixel high is missing from the dark one; on a shaded ground the digits run into the bar in the pale one.
+  - A second try without the bar. Printed close to a number, the bar gets into its crop and the number is not read: `63 × 1½` was missing from a booklet (its page was named in the warning). Numbers that fail are read again with the bars painted over. On 371 scanned pages that gave 687 of 758 fractions instead of 671; the 16 new ones match the images and none was lost. Painting the bars over for every number lost 6.
   - The upper number is looked for by its digits near the bar, not by place alone: places are off by up to half a digit, and `3 1/6` became `1/6 1`.
   - `1. 1/6 of` on a Hebrew line came out as `1/6.1`, because turning the line around keeps neighbouring digits in order. `_number_first` puts the exercise number back in front.
   - Pages where a fraction is not certain are named in a warning: a number Indra is unsure of, an empty box for a number, or a mark it left out in between (`3 × 1/7` without its sign is another number). More than 5% of the pages sends the file to `.needsReview`. Other damage to an equation is left as it is. The numbers must stand alone, or a dash in running text counts. Known false alarm: an upright footer on a page whose content is printed sideways.

@@ -116,6 +116,33 @@ fraction(gray, 50, 50)
 got = line(gray, [("3", 23), ("1", 54)])
 check("a sign left out before a fraction is noticed", got == ("3 1/4", False), got)
 
+
+
+class BarSpoils(Line):
+    """Cannot read a number whose crop has the bar in it, as happened to `1 1/2`."""
+
+    def recognize(self, gray, boxes, *args, **options):
+        if boxes[0][2] >= 899:
+            return super().recognize(gray, boxes, *args, **options)
+        out = []
+        for x0, y0, x1, y1 in boxes.astype(int):
+            crop = gray[y0:y1, x0:x1] < 128
+            spoiled = crop[:5].mean(axis=1).max() > 0.5  # not the bar of the 4 itself
+            out.append(("", 0.4, []) if spoiled else ("1" if y1 < 50 * SCALE + 3 else "4", 1.0, []))
+        return out
+
+
+gray = page()
+write(gray, "1", 51, 46)
+bar(gray, 50, 50, 8)
+write(gray, "4", 51, 58.6)
+ocr = BarSpoils([("1", 54)], ("1", "4"))
+reader = ocr_fractions.Reader(ocr)
+reader.scale = SCALE
+boxes, _pictures = ocr.detect_all(gray)
+got = ocr.recognize(gray, boxes)[0][0]
+check("a number too close to the bar is read again without it", got == "1/4", got)
+
 # A page tried at other turns keeps the count of the turn that was chosen, and
 # a column read again from an equal copy of the page keeps its fractions.
 gray = page()

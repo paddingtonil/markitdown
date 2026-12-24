@@ -1,185 +1,188 @@
-import SwiftUI
-import CoreText
 import AppKit
-import os.log
+import SwiftUI
 
-/// Design tokens for the "Direction 1c: Single Stream" visual redesign.
-/// Named tokens only — the rest of the UI should never reference raw hex
-/// values directly.
+/// Tokens of the "Margin" design system: every file is one row, whose margin
+/// says what happened and which pages to check. Yellow always means review; red
+/// always means a failure, an error or an irreversible action; everything else
+/// is ink on paper. Views use the semantic names, never `Primitive` or raw hex.
 enum DS {
 
-    // MARK: - Colors
+    // MARK: - Primitive values (do not use in views)
+
+    enum Primitive {
+        static let white: UInt32 = 0xFFFFFF
+        static let ink25: UInt32 = 0xFCFCFB
+        static let ink50: UInt32 = 0xF0F2F0
+        static let ink100: UInt32 = 0xE9ECEA
+        static let ink200: UInt32 = 0xD8DCDA
+        static let ink400: UInt32 = 0xA9B1B0
+        static let ink500: UInt32 = 0x788080
+        static let ink600: UInt32 = 0x545B5C
+        static let ink700: UInt32 = 0x363D3E
+        static let ink750: UInt32 = 0x333A3C
+        static let ink800: UInt32 = 0x2A3133
+        static let ink850: UInt32 = 0x1E2324
+        static let ink950: UInt32 = 0x141718
+        static let yellow300: UInt32 = 0xFFDC57
+        static let yellow400: UInt32 = 0xEBC64A
+        static let red400: UInt32 = 0xEE857C
+        static let red700: UInt32 = 0xA8261E
+        static let red950: UInt32 = 0x210604
+    }
+
+    /// A colour that follows the light or dark appearance of the view it is drawn in.
+    static func adaptive(light: UInt32, dark: UInt32) -> SwiftUI.Color {
+        SwiftUI.Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let hex = isDark ? dark : light
+            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                           green: CGFloat((hex >> 8) & 0xFF) / 255,
+                           blue: CGFloat(hex & 0xFF) / 255,
+                           alpha: 1)
+        })
+    }
+
+    // MARK: - Semantic colours
 
     enum Color {
-        static let bg = SwiftUI.Color(hex: 0xF5EAD8)
-        static let surface = SwiftUI.Color(hex: 0xEBDDC5)
-        static let text = SwiftUI.Color(hex: 0x201E1D)
-        static let accent = SwiftUI.Color(hex: 0xC67139)
-        static let accent2 = SwiftUI.Color(hex: 0x7A8A5E)
-        static let divider = SwiftUI.Color(hex: 0x201E1D).opacity(0.16)
+        /// Window, rows, sheets
+        static let backgroundWindow = adaptive(light: Primitive.ink25, dark: Primitive.ink950)
+        static let backgroundMargin = adaptive(light: Primitive.ink50, dark: Primitive.ink850)
+        /// Markdown preview
+        static let backgroundCode = adaptive(light: Primitive.ink50, dark: Primitive.ink850)
+        static let backgroundField = adaptive(light: Primitive.white, dark: Primitive.ink850)
+        static let backgroundControl = adaptive(light: Primitive.ink25, dark: Primitive.ink950)
+        /// Hover; also the whole-window drop highlight
+        static let backgroundControlHover = adaptive(light: Primitive.ink100, dark: Primitive.ink800)
+        static let backgroundControlPressed = adaptive(light: Primitive.ink200, dark: Primitive.ink750)
 
-        // Neutrals
-        static let neutral100 = SwiftUI.Color(hex: 0xF9F4ED)
-        static let neutral200 = SwiftUI.Color(hex: 0xEEE7DB)
-        static let neutral300 = SwiftUI.Color(hex: 0xDCD3C4)
-        static let neutral400 = SwiftUI.Color(hex: 0xC0B6A5)
-        static let neutral500 = SwiftUI.Color(hex: 0xA19786)
-        static let neutral600 = SwiftUI.Color(hex: 0x82796A)
-        static let neutral700 = SwiftUI.Color(hex: 0x645C50)
-        static let neutral800 = SwiftUI.Color(hex: 0x474238)
-        static let neutral900 = SwiftUI.Color(hex: 0x2E2B25)
+        static let textPrimary = adaptive(light: Primitive.ink950, dark: Primitive.ink50)
+        /// Stage, time left, hints
+        static let textSecondary = adaptive(light: Primitive.ink600, dark: Primitive.ink400)
+        static let textDisabled = adaptive(light: Primitive.ink500, dark: Primitive.ink500)
+        static let textDanger = adaptive(light: Primitive.red700, dark: Primitive.red400)
 
-        // Accent (terracotta) ramp
-        static let accent100 = SwiftUI.Color(hex: 0xFFF2EB)
-        static let accent200 = SwiftUI.Color(hex: 0xFFE1D0)
-        static let accent300 = SwiftUI.Color(hex: 0xFFC6A5)
-        static let accent400 = SwiftUI.Color(hex: 0xF6A06B)
-        static let accent500 = SwiftUI.Color(hex: 0xD67F48)
-        static let accent600 = SwiftUI.Color(hex: 0xB2622D)
-        static let accent700 = SwiftUI.Color(hex: 0x8C491A)
-        static let accent800 = SwiftUI.Color(hex: 0x643312)
-        static let accent900 = SwiftUI.Color(hex: 0x402310)
+        /// Lines between rows
+        static let borderDivider = adaptive(light: Primitive.ink200, dark: Primitive.ink800)
+        /// Edges of buttons, fields and toggles
+        static let borderControl = adaptive(light: Primitive.ink500, dark: Primitive.ink500)
+        /// Line under the title bar and under sheet titles
+        static let borderStrong = adaptive(light: Primitive.ink950, dark: Primitive.ink500)
 
-        // Accent-2 (sage) ramp
-        static let accent2_100 = SwiftUI.Color(hex: 0xF0FAE1)
-        static let accent2_200 = SwiftUI.Color(hex: 0xE1EECC)
-        static let accent2_300 = SwiftUI.Color(hex: 0xCCDBB2)
-        static let accent2_400 = SwiftUI.Color(hex: 0xAEBF92)
-        static let accent2_500 = SwiftUI.Color(hex: 0x8FA073)
-        static let accent2_600 = SwiftUI.Color(hex: 0x728157)
-        static let accent2_700 = SwiftUI.Color(hex: 0x56633F)
-        static let accent2_800 = SwiftUI.Color(hex: 0x3D472B)
-        static let accent2_900 = SwiftUI.Color(hex: 0x272E1B)
+        static let actionPrimaryBackground = adaptive(light: Primitive.ink950, dark: Primitive.ink50)
+        static let actionPrimaryHover = adaptive(light: Primitive.ink700, dark: Primitive.white)
+        static let actionPrimaryPressed = adaptive(light: Primitive.ink600, dark: Primitive.ink200)
+        static let actionPrimaryForeground = adaptive(light: Primitive.white, dark: Primitive.ink950)
+
+        static let progressFill = adaptive(light: Primitive.ink950, dark: Primitive.ink50)
+        static let progressTrack = adaptive(light: Primitive.ink200, dark: Primitive.ink700)
     }
 
-    // MARK: - Radius
+    /// How a state looks in the margin. States differ by symbol and label too,
+    /// so they still separate without colour.
+    struct StatusStyle {
+        let symbol: String
+        let foreground: SwiftUI.Color
+        let background: SwiftUI.Color
+    }
+
+    enum Status {
+        static let waiting = StatusStyle(
+            symbol: "clock",
+            foreground: Color.textSecondary,
+            background: Color.backgroundWindow)
+        static let converting = StatusStyle(
+            symbol: "arrow.triangle.2.circlepath",
+            foreground: Color.textPrimary,
+            background: Color.backgroundMargin)
+        static let converted = StatusStyle(
+            symbol: "checkmark",
+            foreground: Color.textSecondary,
+            background: Color.backgroundMargin)
+        /// Converted, with something to read about it
+        static let notes = StatusStyle(
+            symbol: "checkmark",
+            foreground: Color.textPrimary,
+            background: Color.backgroundMargin)
+        static let review = StatusStyle(
+            symbol: "exclamationmark.triangle",
+            foreground: adaptive(light: Primitive.ink950, dark: Primitive.ink950),
+            background: adaptive(light: Primitive.yellow300, dark: Primitive.yellow400))
+        static let failed = StatusStyle(
+            symbol: "xmark.octagon",
+            foreground: adaptive(light: Primitive.white, dark: Primitive.red950),
+            background: adaptive(light: Primitive.red700, dark: Primitive.red400))
+    }
+
+    // MARK: - Spacing, radius, stroke, size
+
+    enum Space {
+        static let xxs: CGFloat = 2
+        static let xs: CGFloat = 4
+        static let s: CGFloat = 8
+        static let m: CGFloat = 12
+        static let l: CGFloat = 16
+        static let xl: CGFloat = 24
+        static let xxl: CGFloat = 32
+    }
 
     enum Radius {
-        static let sm: CGFloat = 8
-        static let md: CGFloat = 16
-        static let lg: CGFloat = 28
+        static let control: CGFloat = 4
+        static let panel: CGFloat = 8
     }
 
-    // MARK: - Font registration
+    enum Stroke {
+        static let hairline: CGFloat = 1
+        static let focus: CGFloat = 3
+    }
 
-    /// PostScript/family name of the registered display face. "Caprasimo"
-    /// is a single-weight family, confirmed via `Font.custom` fallback
-    /// behavior (falls back silently to the system font if this name isn't
-    /// actually registered, so getting this string right matters).
-    static let displayFontName = "Caprasimo"
+    enum Size {
+        /// The column that holds states, page numbers and form labels
+        static let margin: CGFloat = 148
+        static let control: CGFloat = 28
+        static let controlSmall: CGFloat = 24
+        static let icon: CGFloat = 16
+        static let progress: CGFloat = 6
+        static let toggleWidth: CGFloat = 38
+        static let toggleHeight: CGFloat = 22
+        static let radio: CGFloat = 16
+        static let sheet: CGFloat = 520
+        static let settings: CGFloat = 600
+        static let popover: CGFloat = 280
+        static let preview: CGFloat = 132
+    }
 
-    private static let registrationLog = Logger(subsystem: "com.local.markitdown", category: "font-registration")
+    // MARK: - Type
 
-    /// Whether `CTFontManagerRegisterFontsForURL` reported success for the
-    /// bundled Caprasimo font. Checked at launch so a silent registration
-    /// failure doesn't quietly fall back to the system font unnoticed.
-    private(set) static var isDisplayFontRegistered = false
+    enum TextStyle {
+        /// Fixed English headings only, never file names or document text: the
+        /// serif has no Hebrew.
+        static let display = Font.system(size: 64, weight: .medium, design: .serif)
+        static let title = Font.system(size: 22, weight: .medium, design: .serif)
 
-    /// Loads and registers the bundled Caprasimo font file via CoreText so
-    /// `Font.custom("Caprasimo", size:)` resolves correctly. Must be called
-    /// once, early at app launch (before any view using the display font is
-    /// drawn).
-    static func registerFonts() {
-        guard let url = Bundle.module.url(forResource: "Caprasimo-Regular", withExtension: "ttf", subdirectory: "Fonts")
-            ?? Bundle.module.url(forResource: "Caprasimo-Regular", withExtension: "ttf")
-        else {
-            registrationLog.error("Caprasimo-Regular.ttf not found in Bundle.module resources.")
-            isDisplayFontRegistered = false
-            return
+        /// Percentage and page numbers in the margin
+        static let figure = Font.system(size: 28, weight: .semibold).monospacedDigit()
+        /// The same, over five characters
+        static let figureCompact = Font.system(size: 22, weight: .semibold).monospacedDigit()
+        static let heading = Font.system(size: 15, weight: .semibold)
+        static let bodyStrong = Font.system(size: 13, weight: .semibold)
+        static let body = Font.system(size: 13)
+        static let captionStrong = Font.system(size: 12, weight: .semibold)
+        static let caption = Font.system(size: 12)
+        static let code = Font.system(size: 12, design: .monospaced)
+    }
+
+    // MARK: - Motion
+
+    /// Read `accessibilityReduceMotion` in the view and pass it in; a nil
+    /// animation applies the change at once.
+    enum Motion {
+        static func fast(reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : .easeOut(duration: 0.12)
         }
-
-        var errorRef: Unmanaged<CFError>?
-        let success = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &errorRef)
-        if success {
-            isDisplayFontRegistered = true
-            registrationLog.info("Registered Caprasimo font from \(url.path, privacy: .public).")
-        } else {
-            isDisplayFontRegistered = false
-            let message = errorRef?.takeUnretainedValue().localizedDescription ?? "unknown error"
-            registrationLog.error("Failed to register Caprasimo font at \(url.path, privacy: .public): \(message, privacy: .public)")
+        static func standard(reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : .easeInOut(duration: 0.2)
         }
-    }
-}
-
-extension Font {
-    /// The Caprasimo display face, used ONLY for the handful of
-    /// headline/brand moments called out in the design spec. Everything
-    /// else in the UI stays on the system font.
-    static func caprasimo(_ size: CGFloat) -> Font {
-        .custom(DS.displayFontName, size: size)
-    }
-}
-
-extension SwiftUI.Color {
-    init(hex: UInt32, opacity: Double = 1) {
-        let r = Double((hex >> 16) & 0xFF) / 255
-        let g = Double((hex >> 8) & 0xFF) / 255
-        let b = Double(hex & 0xFF) / 255
-        self.init(.sRGB, red: r, green: g, blue: b, opacity: opacity)
-    }
-}
-
-// MARK: - Shared button / tag styles
-
-/// Pill-shaped primary action button (terracotta background, white text).
-struct PrimaryPillButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(
-                Capsule().fill(DS.Color.accent.opacity(configuration.isPressed ? 0.85 : 1))
-            )
-    }
-}
-
-/// Pill-shaped secondary action button (transparent background, bordered).
-struct SecondaryPillButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(DS.Color.accent700)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(
-                Capsule()
-                    .fill(configuration.isPressed ? DS.Color.neutral200 : SwiftUI.Color.clear)
-            )
-            .overlay(
-                Capsule().strokeBorder(DS.Color.neutral300, lineWidth: 1)
-            )
-    }
-}
-
-/// Small (32pt) circular icon button (neutral background, neutral icon).
-struct CircularIconButtonStyle: ButtonStyle {
-    var diameter: CGFloat = 32
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(DS.Color.neutral700)
-            .frame(width: diameter, height: diameter)
-            .background(
-                Circle().fill(configuration.isPressed ? DS.Color.neutral300 : DS.Color.neutral100)
-            )
-    }
-}
-
-/// A small rounded status pill/tag, e.g. "Converted", "Converting", "Retry".
-struct PillTag: View {
-    let text: String
-    var background: SwiftUI.Color
-    var foreground: SwiftUI.Color
-    var bold: Bool = false
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 12, weight: bold ? .bold : .medium))
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(background))
+        static let loop = Animation.linear(duration: 1.4).repeatForever(autoreverses: false)
     }
 }

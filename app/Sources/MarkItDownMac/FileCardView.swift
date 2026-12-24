@@ -2,11 +2,11 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-/// A single card in the file stream. Renders one of four visual states
-/// (converted/collapsed, converted/expanded, converting, failed) depending
-/// on the file's `DroppedFile.Status`, matching the "Direction 1c" spec.
+/// One file: its margin says what happened and which pages to check, and the
+/// row beside it holds the name, the actions and every note in full.
 struct FileCardView: View {
     @EnvironmentObject private var viewModel: ConversionViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let file: DroppedFile
 
     private var isExpanded: Bool {
@@ -23,9 +23,9 @@ struct FileCardView: View {
         return false
     }
 
-    /// The card's notes as plain text for the clipboard: the file name,
-    /// then each validation warning or the full error message (the card
-    /// itself cuts a long one short). `nil` when the card has no notes.
+    /// The row's notes as plain text for the clipboard: the file name,
+    /// then each validation warning or the full error message (the row
+    /// itself cuts a long one short). `nil` when there are no notes.
     private var notesText: String? {
         let notes: [String]
         switch file.status {
@@ -42,42 +42,26 @@ struct FileCardView: View {
         return ([file.displayName] + notes).joined(separator: "\n\n")
     }
 
-    @ViewBuilder
-    private var copyNotesButton: some View {
-        if let notes = notesText {
-            Button {
-                copyToPasteboard(notes)
-            } label: {
-                Image(systemName: "text.bubble")
-            }
-            .buttonStyle(CircularIconButtonStyle())
-            .help("Copy notes")
-        }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            if isExpanded {
-                switch file.status {
-                case .done(let markdown, _), .needsReview(let markdown, _):
-                    expandedPanel(markdown)
-                default:
-                    EmptyView()
+        HStack(alignment: .top, spacing: 0) {
+            margin
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: DS.Space.m) {
+                    fileName
+                    actions
+                }
+                .frame(minHeight: DS.Size.controlSmall)
+                details
+                if isExpanded, let markdown {
+                    preview(markdown)
                 }
             }
+            .padding(.vertical, DS.Space.m)
+            .padding(.horizontal, DS.Space.l)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 14)
-        .padding(.horizontal, 22)
-        .background(
-            RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous)
-                .fill(Color.white)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DS.Radius.lg, style: .continuous)
-                .strokeBorder((isFailed || isNeedsReview) ? DS.Color.accent300 : Color.clear, lineWidth: 1.5)
-        )
-        .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: 4)
+        .marginColumn(status.background)
+        .bottomDivider()
         .contextMenu {
             if let notes = notesText {
                 Button("Copy notes") { copyToPasteboard(notes) }
@@ -99,154 +83,150 @@ struct FileCardView: View {
         }
     }
 
-    // MARK: - Header row (present in every state)
-
-    @ViewBuilder
-    private var header: some View {
-        HStack(spacing: 14) {
-            leadingIcon
-
-            titleAndMeta
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    viewModel.toggleExpanded(file)
-                }
-
-            Spacer(minLength: 8)
-
-            trailing
+    /// The converted text, once there is one.
+    private var markdown: String? {
+        switch file.status {
+        case .done(let markdown, _), .needsReview(let markdown, _): return markdown
+        case .pending, .converting, .failed: return nil
         }
     }
 
-    @ViewBuilder
-    private var titleAndMeta: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(file.displayName)
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(DS.Color.text)
-                .lineLimit(1)
-                .truncationMode(.middle)
+    private var notes: [ConversionNote] {
+        switch file.status {
+        case .done(_, let warnings), .needsReview(_, let warnings): return ConversionNote.sorted(warnings)
+        case .pending, .converting, .failed: return []
+        }
+    }
 
+    // MARK: - Margin
+
+    private var status: DS.StatusStyle {
+        switch file.status {
+        case .pending: return DS.Status.waiting
+        case .converting: return DS.Status.converting
+        case .done(_, let warnings): return warnings.isEmpty ? DS.Status.converted : DS.Status.notes
+        case .needsReview: return DS.Status.review
+        case .failed: return DS.Status.failed
+        }
+    }
+
+    private var statusLabel: String {
+        switch file.status {
+        case .pending: return "Waiting"
+        case .converting: return "Converting"
+        case .done: return "Converted"
+        case .needsReview: return "Needs review"
+        case .failed: return "Failed"
+        }
+    }
+
+    private var margin: some View {
+        MarginCell(style: status, label: statusLabel) {
+            if case .converting = file.status, let progress = file.progress {
+                Text(progress.percentText).font(DS.TextStyle.figure)
+            } else if let pages = MarginPages(notes) {
+                Text(pages.unit).font(DS.TextStyle.caption)
+                Text(pages.first)
+                    .font(pages.first.count > 5 ? DS.TextStyle.figureCompact : DS.TextStyle.figure)
+                    .lineLimit(1)
+                if pages.others > 0 {
+                    Text("+\(pages.others) more").font(DS.TextStyle.caption)
+                }
+            } else if !notes.isEmpty {
+                Text("\(notes.count) note\(notes.count == 1 ? "" : "s")").font(DS.TextStyle.caption)
+            }
+        }
+    }
+
+    // MARK: - Row
+
+    /// One `Text` for the whole name: shortening in the middle then keeps the
+    /// extension, and Hebrew and English stay in the right order.
+    private var fileName: some View {
+        Text(file.displayName)
+            .font(DS.TextStyle.heading)
+            .foregroundStyle(DS.Color.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(file.displayName)
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xxs) {
             if !file.helpers.isEmpty {
-                Text("Helper files: " + file.helpers.map(\.lastPathComponent).joined(separator: ", "))
-                    .font(.system(size: 11))
-                    .foregroundStyle(DS.Color.neutral700)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
+                secondary("Helper files: " + file.helpers.map { DroppedFile.isolated($0.lastPathComponent) }.joined(separator: ", "))
             }
 
             switch file.status {
             case .pending:
-                Text("Waiting to convert…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.neutral700)
+                EmptyView()
             case .converting:
                 if let progress = file.progress {
-                    progressLines(progress)
-                } else {
-                    IndeterminateBar()
-                        .frame(height: 4)
-                        .frame(maxWidth: 220)
+                    secondary([progress.stageText, progress.timeLeftText].compactMap { $0 }.joined(separator: " · "))
+                        .monospacedDigit()
                 }
-            case .done(let markdown, let warnings):
-                Text(DroppedFile.metaLine(fileTypeLabel: file.fileTypeLabel, markdown: markdown))
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.neutral700)
-                completenessLine
-                warningList(warnings, color: DS.Color.accent700)
-            case .needsReview(let markdown, let warnings):
-                Text(DroppedFile.metaLine(fileTypeLabel: file.fileTypeLabel, markdown: markdown))
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.neutral700)
-                completenessLine
-                warningList(
-                    warnings.isEmpty ? ["This conversion needs review before use."] : warnings,
-                    color: DS.Color.accent900
-                )
+                ProgressLine(fraction: file.progress?.fraction)
+                    .padding(.top, DS.Space.s - DS.Space.xxs)
+            case .done(let markdown, _), .needsReview(let markdown, _):
+                secondary(DroppedFile.metaLine(fileTypeLabel: file.fileTypeLabel, markdown: markdown))
+                // Shown on every converted file, so "not checked" is never
+                // mistaken for "checked and complete".
+                if let completeness = file.completeness {
+                    secondary(completeness)
+                }
+                noteList
             case .failed(let message):
                 Text(message)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.accent900)
-                    .lineLimit(2)
+                    .font(DS.TextStyle.body)
+                    .foregroundStyle(DS.Color.textPrimary)
+                    .lineLimit(4)
+                    .help(message)
                     .textSelection(.enabled)
             }
         }
+        .padding(.top, DS.Space.xxs)
     }
 
-    /// The bar, the percentage and the time left, over what is being done.
-    private func progressLines(_ progress: ConversionProgress) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                ProgressBar(fraction: progress.fraction)
-                    .frame(height: 6)
-                    .frame(maxWidth: 220)
-                Text(progress.percentText)
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(DS.Color.accent700)
-                    .fixedSize()
-                if let timeLeft = progress.timeLeftText {
-                    Text(timeLeft)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DS.Color.neutral700)
-                        .lineLimit(1)
-                }
-            }
-            Text(progress.stageText)
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(DS.Color.neutral700)
-                .lineLimit(1)
-        }
-        .padding(.top, 2)
-        .accessibilityElement(children: .combine)
-    }
-
-    /// Whether the source's words arrived. Shown on every converted card, so
-    /// "not checked" is never mistaken for "checked and complete".
-    @ViewBuilder
-    private var completenessLine: some View {
-        if let note = file.completeness {
-            Text(note)
-                .font(.system(size: 11))
-                .foregroundStyle(DS.Color.neutral700)
-                .textSelection(.enabled)
-        }
-    }
-
-    /// A note about how the page was laid out (tables split in the wrong
-    /// places, messy formatting) rather than about missing or wrong text: the
-    /// words are there, so it gets a layout icon, not a warning triangle.
-    /// Matches the engine's wording in `_validate` (convert_driver.py).
-    private static func isLayoutNote(_ warning: String) -> Bool {
-        warning.contains("table rows are almost empty")
-            || warning.hasPrefix("The layout of the text is not clean")
-    }
-
-    /// Every validation note, one under another, so the pages a note names
-    /// (e.g. "Found on pages 17-19") are on the card and not behind a
-    /// tooltip. Each wraps to at most three lines; the full text is still
-    /// the tooltip.
-    @ViewBuilder
-    private func warningList(_ warnings: [String], color: Color) -> some View {
-        if !warnings.isEmpty {
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(Array(warnings.enumerated()), id: \.offset) { _, warning in
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Image(systemName: Self.isLayoutNote(warning)
-                              ? "rectangle.split.3x3"
-                              : "exclamationmark.triangle.fill")
-                            .font(.system(size: 9))
-                        Text(warning)
-                            .lineLimit(3)
-                            .truncationMode(.tail)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(color)
+    private func secondary(_ text: String) -> some View {
+        Text(text)
+            .font(DS.TextStyle.body)
+            .foregroundStyle(DS.Color.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
-            .help(warnings.joined(separator: "\n\n"))
+    }
+
+    /// Every note in full, so nothing worth checking hides behind a tooltip.
+    @ViewBuilder
+    private var noteList: some View {
+        if isNeedsReview && notes.isEmpty {
+            noteView(symbol: "exclamationmark.triangle", heading: "Content warning",
+                     text: "This conversion needs review before use.")
         }
+        ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
+            noteView(symbol: note.isLayout ? "text.alignleft" : "exclamationmark.triangle",
+                     heading: note.isLayout ? "Layout note" : "Content warning",
+                     text: note.text)
+        }
+    }
+
+    private func noteView(symbol: String, heading: String, text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.s) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: DS.Size.icon)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(heading).font(DS.TextStyle.bodyStrong)
+                Text(text)
+                    .font(DS.TextStyle.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .foregroundStyle(DS.Color.textPrimary)
+        .padding(.top, DS.Space.s - DS.Space.xxs)
     }
 
     /// For helper files whose name does not show which PDF they belong to.
@@ -262,150 +242,49 @@ struct FileCardView: View {
         }
     }
 
-    // MARK: - Leading icon
+    // MARK: - Buttons
 
-    @ViewBuilder
-    private var leadingIcon: some View {
-        switch file.status {
-        case .pending:
-            circularIcon(background: DS.Color.accent100) {
-                Image(systemName: "doc")
-                    .foregroundStyle(DS.Color.accent600)
+    private var actions: some View {
+        HStack(spacing: DS.Space.s) {
+            if isNeedsReview || isFailed {
+                Button("Retry") { viewModel.retry(file) }
+                    .buttonStyle(.margin(small: true))
             }
-        case .converting:
-            circularIcon(background: DS.Color.accent100) {
-                SpinningRing()
+            if isNeedsReview {
+                Button("Use Anyway") { viewModel.acceptReview(file) }
+                    .buttonStyle(.margin(small: true))
+                    .help("Treat this file as converted. Its warnings stay visible.")
             }
-        case .done(_, let warnings):
-            circularIcon(background: DS.Color.accent100) {
-                Image(systemName: warnings.isEmpty ? "doc.text" : "doc.text.magnifyingglass")
-                    .foregroundStyle(DS.Color.accent600)
-            }
-        case .needsReview, .failed:
-            circularIcon(background: DS.Color.accent200) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(DS.Color.accent900)
-            }
-        }
-    }
-
-    private func circularIcon<Content: View>(background: Color, @ViewBuilder content: () -> Content) -> some View {
-        ZStack {
-            Circle().fill(background)
-            content()
-        }
-        .frame(width: 40, height: 40)
-    }
-
-    // MARK: - Trailing controls
-
-    @ViewBuilder
-    private var trailing: some View {
-        switch file.status {
-        case .pending:
-            EmptyView()
-        case .converting:
-            PillTag(text: "Converting", background: DS.Color.accent100, foreground: DS.Color.accent700)
-        case .done(let markdown, let warnings):
-            HStack(spacing: 10) {
-                if warnings.isEmpty {
-                    PillTag(text: "Converted", background: DS.Color.accent2_100, foreground: DS.Color.accent2_700)
-                } else {
-                    PillTag(text: "Converted*", background: DS.Color.accent100, foreground: DS.Color.accent700)
-                        .help(warnings.joined(separator: "\n\n"))
+            if let notes = notesText {
+                IconButton(label: "Copy notes", symbol: "text.bubble", small: true) {
+                    copyToPasteboard(notes)
                 }
-                copyNotesButton
-                Button {
+            }
+            if let markdown {
+                IconButton(label: "Copy Markdown", symbol: "doc.on.doc", small: true) {
                     copyToPasteboard(markdown)
-                } label: {
-                    Image(systemName: "doc.on.doc")
                 }
-                .buttonStyle(CircularIconButtonStyle())
-                .help("Copy Markdown")
-
-                Button {
-                    save(markdown: markdown)
-                } label: {
-                    Image(systemName: "square.and.arrow.down")
+                if !isNeedsReview {
+                    IconButton(label: "Save As…", symbol: "square.and.arrow.down", small: true) {
+                        save(markdown: markdown)
+                    }
                 }
-                .buttonStyle(CircularIconButtonStyle())
-                .help("Save As…")
-            }
-        case .needsReview(let markdown, let warnings):
-            HStack(spacing: 10) {
-                PillTag(text: "Needs review", background: DS.Color.accent200, foreground: DS.Color.accent900)
-                    .help(warnings.joined(separator: "\n\n"))
-
-                Button {
-                    viewModel.retry(file)
-                } label: {
-                    Text("Retry")
+                IconButton(label: isExpanded ? "Hide Markdown preview" : "Show Markdown preview",
+                           symbol: isExpanded ? "chevron.up" : "chevron.down", small: true) {
+                    withAnimation(DS.Motion.standard(reduceMotion: reduceMotion)) {
+                        viewModel.toggleExpanded(file)
+                    }
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(DS.Color.accent700)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(DS.Color.accent100))
-
-                Button {
-                    viewModel.acceptReview(file)
-                } label: {
-                    Text("Use Anyway")
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(DS.Color.accent900))
-                .help("The converted text is available in the panel below -- copy or save it directly if you'd rather not mark it as reviewed yet.")
-
-                copyNotesButton
-
-                Button {
-                    copyToPasteboard(markdown)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                }
-                .buttonStyle(CircularIconButtonStyle())
-                .help("Copy Markdown")
-            }
-        case .failed:
-            HStack(spacing: 10) {
-                copyNotesButton
-
-                Button {
-                    viewModel.retry(file)
-                } label: {
-                    Text("Retry")
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(DS.Color.accent700)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(DS.Color.accent100))
             }
         }
     }
 
-    // MARK: - Expanded markdown panel
-
-    private func expandedPanel(_ markdown: String) -> some View {
-        ScrollView {
-            Text(markdown)
-                .font(.system(size: 12.5, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-        }
-        .frame(maxHeight: 360)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(DS.Color.neutral100)
-        )
-        .padding(.top, 14)
+    private func preview(_ markdown: String) -> some View {
+        MarkdownPreview(markdown: markdown)
+            .frame(height: DS.Size.preview)
+            .background(DS.Color.backgroundCode)
+            .clipShape(RoundedRectangle(cornerRadius: DS.Radius.panel))
+            .padding(.top, DS.Space.m)
     }
 
     // MARK: - Actions
@@ -468,71 +347,5 @@ struct FileCardView: View {
         if panel.runModal() == .OK, let url = panel.url {
             try? markdown.write(to: url, atomically: true, encoding: .utf8)
         }
-    }
-}
-
-// MARK: - Converting-state decorations
-
-/// A looping rotating arc used inside the leading icon while a file is
-/// converting. SwiftUI-native (Circle trim + rotation animation) rather
-/// than matching any specific CSS keyframe mechanics.
-private struct SpinningRing: View {
-    @State private var isSpinning = false
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(DS.Color.accent200, lineWidth: 3)
-            Circle()
-                .trim(from: 0, to: 0.28)
-                .stroke(DS.Color.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(isSpinning ? 360 : 0))
-                .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: isSpinning)
-        }
-        .frame(width: 22, height: 22)
-        .onAppear { isSpinning = true }
-    }
-}
-
-/// The share of a conversion that is done.
-private struct ProgressBar: View {
-    let fraction: Double
-
-    var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(DS.Color.neutral200)
-                Capsule()
-                    .fill(DS.Color.accent)
-                    .frame(width: max(proxy.size.height, proxy.size.width * fraction))
-            }
-        }
-        .animation(.easeOut(duration: 0.4), value: fraction)
-        .accessibilityHidden(true)
-    }
-}
-
-/// An indeterminate progress bar (a sliding highlight segment), until the
-/// first progress report and for formats that send none: it loops rather
-/// than showing a fabricated fraction.
-private struct IndeterminateBar: View {
-    @State private var animate = false
-
-    var body: some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            let segmentWidth = max(width * 0.35, 24)
-
-            ZStack(alignment: .leading) {
-                Capsule().fill(DS.Color.neutral200)
-                Capsule()
-                    .fill(DS.Color.accent)
-                    .frame(width: segmentWidth)
-                    .offset(x: animate ? width - segmentWidth : 0)
-                    .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: animate)
-            }
-        }
-        .clipShape(Capsule())
-        .onAppear { animate = true }
     }
 }

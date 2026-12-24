@@ -39,6 +39,13 @@ struct DroppedFile: Identifiable, Equatable {
         url.lastPathComponent
     }
 
+    /// `name` for use inside an English sentence. Without the marks, a Hebrew
+    /// name at the start turns the whole sentence right to left, and one in the
+    /// middle pulls the punctuation beside it out of place.
+    static func isolated(_ name: String) -> String {
+        "\u{200E}\u{2068}\(name)\u{2069}"
+    }
+
     /// Suggested filename for "Save As…": <original-basename>.md
     var suggestedMarkdownFilename: String {
         url.deletingPathExtension().lastPathComponent + ".md"

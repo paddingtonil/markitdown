@@ -1,100 +1,72 @@
 import SwiftUI
 
-/// First-launch / no-files state: the big Caprasimo headline, body copy,
-/// action buttons, and a bundled-runtime status row, with two soft
-/// decorative circles in the background on the right.
+/// No files yet: the headline and the ways to start, beside a margin that says
+/// whether the converter is ready.
 struct EmptyStateView: View {
+    let isReady: Bool
     let onChooseFile: () -> Void
     let onImportWebsite: () -> Void
     @State private var showsFormatsPopover = false
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            decorativeCircles
-
+        HStack(alignment: .bottom, spacing: 0) {
+            readiness
             content
-                .frame(maxWidth: 620, alignment: .leading)
-                .padding(.leading, 64)
-                .padding(.top, 96)
+                .padding(DS.Space.xxl)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .marginColumn()
+    }
+
+    private var readiness: some View {
+        VStack(alignment: .leading, spacing: DS.Space.xxs) {
+            if isReady {
+                HStack(spacing: DS.Space.s) {
+                    Image(systemName: "checkmark").accessibilityHidden(true)
+                    Text("Converter ready")
+                }
+                .font(DS.TextStyle.bodyStrong)
+                .foregroundStyle(DS.Color.textPrimary)
+                Text("Works offline")
+                    .font(DS.TextStyle.body)
+                    .foregroundStyle(DS.Color.textSecondary)
+            }
+        }
+        .padding(.vertical, DS.Space.l)
+        .padding(.leading, DS.Space.l)
+        .frame(width: DS.Size.margin, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: DS.Space.l) {
             Text("Anything in.\nMarkdown out.")
-                .font(.caprasimo(64))
-                .foregroundStyle(DS.Color.text)
-                .lineSpacing(0)
+                .font(DS.TextStyle.display)
+                .foregroundStyle(DS.Color.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
 
-            Text("Drop a file or a whole folder anywhere in this window. PDFs, Word, PowerPoint, Excel, Outlook messages, HTML, CSV, EPUB, notebooks and ZIP archives all convert on your machine — nothing is uploaded.")
-                .font(.system(size: 17))
-                .foregroundStyle(DS.Color.neutral700)
-                .frame(maxWidth: 460, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+            Hint("Drop a file or a whole folder anywhere in this window. Everything converts on your Mac; nothing is uploaded.")
+                .frame(maxWidth: 420, alignment: .leading)
+                .padding(.bottom, DS.Space.s)
 
-            HStack(spacing: 12) {
-                Button {
-                    onChooseFile()
-                } label: {
-                    Label("Choose files or a folder", systemImage: "arrow.up.doc")
-                }
-                .buttonStyle(PrimaryPillButtonStyle())
+            Button("Choose files or a folder", action: onChooseFile)
+                .buttonStyle(.margin(.primary))
 
-                Button {
-                    onImportWebsite()
-                } label: {
-                    Image(systemName: "globe")
-                }
-                .buttonStyle(CircularIconButtonStyle(diameter: 40))
-                .help("Import a website")
+            Button("Import a website", action: onImportWebsite)
+                .buttonStyle(.margin())
 
-                Button {
-                    showsFormatsPopover = true
-                } label: {
-                    Text("See supported formats")
-                }
-                .buttonStyle(SecondaryPillButtonStyle())
+            Button("See supported formats") { showsFormatsPopover = true }
+                .buttonStyle(.margin(.link))
                 .popover(isPresented: $showsFormatsPopover, arrowEdge: .bottom) {
                     SupportedFormatsPopover()
                 }
-            }
-            .padding(.top, 4)
-
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(DS.Color.accent2)
-                    .frame(width: 8, height: 8)
-                Text("Bundled Python 3.12 runtime ready · works offline")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DS.Color.neutral700)
-            }
-            .padding(.top, 6)
         }
-    }
-
-    private var decorativeCircles: some View {
-        GeometryReader { proxy in
-            ZStack {
-                Circle()
-                    .fill(DS.Color.neutral200)
-                    .frame(width: 340, height: 340)
-                    .position(x: proxy.size.width - 60, y: 140)
-
-                Circle()
-                    .fill(DS.Color.accent2_200)
-                    .frame(width: 200, height: 200)
-                    .position(x: proxy.size.width - 40, y: 360)
-            }
-        }
-        .allowsHitTesting(false)
     }
 }
 
-/// Lightweight popover listing the formats supported by the bundled
-/// runtime (mirrors README.md's "Supported formats" section). Kept
-/// intentionally simple per the design spec — this isn't the focus.
+/// The formats the bundled converter reads (mirrors README.md's "Supported
+/// formats" section).
 private struct SupportedFormatsPopover: View {
     private let formats: [String] = [
         "Plain text, Markdown, HTML, XML, CSV, JSON, RSS/Atom feeds",
@@ -106,25 +78,19 @@ private struct SupportedFormatsPopover: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: DS.Space.s) {
             Text("Supported formats")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(DS.Color.text)
+                .font(DS.TextStyle.heading)
 
             ForEach(formats, id: \.self) { line in
-                HStack(alignment: .top, spacing: 8) {
-                    Circle()
-                        .fill(DS.Color.accent)
-                        .frame(width: 5, height: 5)
-                        .padding(.top, 6)
-                    Text(line)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(DS.Color.neutral700)
-                }
+                Text(line)
+                    .font(DS.TextStyle.body)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(16)
-        .frame(width: 320, alignment: .leading)
-        .background(DS.Color.bg)
+        .foregroundStyle(DS.Color.textPrimary)
+        .padding(DS.Space.l)
+        .frame(width: DS.Size.popover, alignment: .leading)
+        .background(DS.Color.backgroundWindow)
     }
 }

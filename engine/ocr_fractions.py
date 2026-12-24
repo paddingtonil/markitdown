@@ -141,7 +141,18 @@ class Reader:
             return
         pad = np.array([-2, -1.5, 2, 1.5]) * self.scale
         numbers = np.array([number for _bar, *pair in fractions for number in pair])
-        found = self._recognize(gray, (numbers + pad).astype(np.float32))
+        crops = (numbers + pad).astype(np.float32)
+        found = self._recognize(gray, crops)
+        # A bar that touches the crop can spoil the number beside it. Those not
+        # read are tried again without the bars; for all, that reads some worse.
+        again = [i for i, (text, sure, _) in enumerate(found) if sure < _SURE or not _NUMBER.fullmatch(text.strip())]
+        if again:
+            bare = gray.copy()
+            for (x0, y0, x1, y1), *_pair in fractions:
+                x0, y0, x1, y1 = max(0, int(x0) - 1), max(0, int(y0) - 1), int(x1) + 2, int(y1) + 1
+                bare[y0:y1, x0:x1] = np.median(gray[max(0, y0 - 20):y1 + 20, max(0, x0 - 20):x1 + 20])
+            for i, line in zip(again, self._recognize(bare, crops[again])):
+                found[i] = line
         painted = gray.copy()
         height, width = gray.shape[:2]
         for i, (bar, upper, lower) in enumerate(fractions):
