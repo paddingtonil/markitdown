@@ -96,6 +96,10 @@ verify_bundle() {
         || fail "$label: missing Contents/Resources/ocr_pages.py"
     [[ -f "$app/Contents/Resources/ocr_tables.py" ]] \
         || fail "$label: missing Contents/Resources/ocr_tables.py"
+    [[ -f "$app/Contents/Resources/ocr_sums.py" ]] \
+        || fail "$label: missing Contents/Resources/ocr_sums.py"
+    [[ -f "$app/Contents/Resources/ocr_fractions.py" ]] \
+        || fail "$label: missing Contents/Resources/ocr_fractions.py"
     [[ -f "$app/Contents/Resources/second_reading.py" ]] \
         || fail "$label: missing Contents/Resources/second_reading.py"
     [[ -f "$app/Contents/Resources/image_export.py" ]] \

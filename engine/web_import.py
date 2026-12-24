@@ -57,6 +57,9 @@ import urllib.request
 import urllib.robotparser
 import xml.etree.ElementTree as ET
 
+# See convert_driver.py: markitdown loads onnxruntime, which reports to Microsoft.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+
 _USER_AGENT = "MarkItDownMac-WebImport/1.0"
 _MAX_BYTES = 20 * 1024 * 1024
 _TIMEOUT = 30

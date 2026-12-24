@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 
 /// Result of a successful conversion: the Markdown itself, plus any
 /// post-conversion validation warnings `convert_driver.py` attached (e.g.
@@ -74,6 +75,19 @@ final class ConversionService {
     /// not to police slow ones. Without it a stall would hold up every file
     /// queued behind it (conversions run one at a time).
     static let conversionTimeout: TimeInterval = 30 * 60
+
+    /// What a PDF gets per page when that is more than `conversionTimeout`.
+    /// Reading the pictures of an illustrated book takes about 4 seconds a page
+    /// on an idle machine and up to 12 on a busy one, so a book of 1,074 pages
+    /// needs over an hour and was always stopped by the fixed limit.
+    static let timeoutPerPage: TimeInterval = 15
+
+    static func timeout(for fileURL: URL) -> TimeInterval {
+        guard fileURL.pathExtension.lowercased() == "pdf",
+              let pages = PDFDocument(url: fileURL)?.pageCount
+        else { return conversionTimeout }
+        return max(conversionTimeout, Double(pages) * timeoutPerPage)
+    }
 
     /// `-B`: Python must not write its bytecode caches, which land inside the
     /// signed app and break its signature. The build ships them ready-made.
@@ -187,9 +201,10 @@ final class ConversionService {
     func convert(
         fileURL: URL,
         helpers: [URL] = [],
-        timeout timeoutInterval: TimeInterval = ConversionService.conversionTimeout,
+        timeout requestedTimeout: TimeInterval? = nil,
         onProgress: @escaping @Sendable (ConversionProgress) -> Void = { _ in }
     ) async throws -> ConversionOutput {
+        let timeoutInterval = requestedTimeout ?? Self.timeout(for: fileURL)
         let process = Process()
         let timedOut = SynchronizedFlag()
 
@@ -213,19 +228,9 @@ final class ConversionService {
 
             let stdoutData = SynchronizedData()
             let stderrData = SynchronizedStderr()
-
-            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if !data.isEmpty {
-                    stdoutData.append(data)
-                }
-            }
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if !data.isEmpty {
-                    stderrData.append(data).forEach(onProgress)
-                }
-            }
+            let output = PipeDrain()
+            output.read(stdoutPipe) { stdoutData.append($0) }
+            output.read(stderrPipe) { stderrData.append($0).forEach(onProgress) }
 
             let timeout = DispatchWorkItem {
                 if process.isRunning {
@@ -236,8 +241,7 @@ final class ConversionService {
 
             process.terminationHandler = { proc in
                 timeout.cancel()
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                output.finish()
 
                 let stderrString = String(data: stderrData.value, encoding: .utf8) ?? ""
 
@@ -435,18 +439,12 @@ extension ConversionService {
                 process.standardError = stderrPipe
                 let stdoutData = SynchronizedData()
                 let stderrData = SynchronizedData()
-                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    if !data.isEmpty { stdoutData.append(data) }
-                }
-                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    if !data.isEmpty { stderrData.append(data) }
-                }
+                let output = PipeDrain()
+                output.read(stdoutPipe) { stdoutData.append($0) }
+                output.read(stderrPipe) { stderrData.append($0) }
 
                 process.terminationHandler = { proc in
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    output.finish()
                     // The script exits 1 when nothing could be imported but
                     // still prints its report, which explains why; so a
                     // readable report wins over the exit code.

@@ -85,6 +85,15 @@ def words(text: str) -> list[str]:
     return _WORD.findall(text.lower())
 
 
+# `ל־50` comes out of the second reading as `50ל`, one word that is nowhere in
+# the result. The number and the letters are looked for separately.
+_NUMBER_BESIDE_HEBREW = re.compile("(?<=\\d)(?=[\u05d0-\u05ea])|(?<=[\u05d0-\u05ea])(?=\\d)")
+
+
+def _page_words(text: str) -> list[str]:
+    return words(_NUMBER_BESIDE_HEBREW.sub(" ", text))
+
+
 def _pdf_units(path: str) -> list[str]:
     import pypdfium2
 
@@ -178,7 +187,9 @@ def _without_furniture(texts: list[str]) -> list[str]:
     seen = Counter(k for lines in pages for k in {key(ln) for ln in lines} if k)
     repeated = {
         k for k, count in seen.items()
-        if count >= _FURNITURE_MIN_PAGES and count >= 0.25 * len(texts)
+        if (count >= _FURNITURE_MIN_PAGES and count >= 0.25 * len(texts))
+        # A short document: on three pages, and on most of them.
+        or (count >= 3 and count > 0.6 * len(texts))
     }
     # A header that changes with the chapter never reaches a quarter of the
     # book, but it always stands first or last on its page.
@@ -221,7 +232,8 @@ def measure(
     def key(word: str) -> str:
         return re.sub(r"\d", "0", word) if kind == "page" else word
 
-    available = Counter(key(word) for word in words(plain))
+    split = _page_words if kind == "page" else words
+    available = Counter(key(word) for word in split(plain))
     units: list[Unit] = []
     unjudged: list[int] = []
     for number, text in enumerate(texts, start=1):
@@ -241,6 +253,7 @@ def measure(
         if is_unusable(source, text):
             unjudged.append(number)
             continue
+        source = split(text)
         lost = []
         for word in source:
             # Some PDFs store Hebrew right to left as drawn, so this second
@@ -256,6 +269,18 @@ def measure(
                 available[found] -= 1
             else:
                 lost.append(word)
+        if kind == "page" and lost:
+            # The second reading also cuts words (`היק פי`). Two neighbours that
+            # are one word of the result are not lost.
+            for first, second in zip(source, source[1:]):
+                if first in lost and second in lost:
+                    whole = next(
+                        (w for w in (first + second, second + first) if available[key(w)] > 0), None
+                    )
+                    if whole:
+                        available[key(whole)] -= 1
+                        lost.remove(first)
+                        lost.remove(second)
         units.append(Unit(number, len(source), len(lost), lost[:_SAMPLE_SIZE]))
     return Coverage(kind, units, unjudged, exact=suffix == ".docx")
 

@@ -12,7 +12,8 @@ faults of real books are visible only there or in the line boxes:
    by row. `_column_text` writes them column after column.
 3. An ornament between paragraphs read as a heading such as "80".
 
-Tables drawn with rules are put together again from their cells (ocr_tables.py).
+Tables drawn with rules are put together again from their cells (ocr_tables.py),
+and exercises in columns from their digits (ocr_sums.py).
 
 Confidence says nothing about text that was never seen. Where the scan has a
 hidden text layer, `read_pdf` also compares each page with it (second_reading.py)
@@ -22,6 +23,8 @@ and reads a page that lost text again.
 import re
 import statistics
 
+import ocr_fractions
+import ocr_sums
 import ocr_tables
 import progress
 import second_reading
@@ -96,15 +99,56 @@ _recorder: ocr_tables.Recorder | None = None
 
 def _read(ocr, gray, *options):
     """(page, the tables Indra wrote in it)."""
-    if _recorder is None:
-        return ocr(gray, *options), []
-    _recorder.tables = []
-    return ocr(gray, *options), _recorder.tables
+    if _recorder is not None:
+        _recorder.tables = []
+    page = ocr(gray, *options)
+    if hasattr(ocr, "fractions"):
+        page.fractions = ocr.fractions.reading
+    return page, _recorder.tables if _recorder is not None else []
+
+
+def _without_sums(ocr, gray, page, tables: list) -> tuple:
+    """
+    (page, its tables, the exercises in columns, whether one was seen). The page
+    is read again without the exercises that could be laid out: their digits are
+    spread over its paragraphs and tables, and cannot be taken out of the text.
+    """
+    try:
+        found, rest, left = ocr_sums.lift(gray, page.lines)
+        reader = getattr(ocr, "fractions", None)
+        if left and reader is not None and page.fractions.written:
+            # A step of a long division, `5` over its rule and `2` below, was
+            # read as the fraction 5/2.
+            scale, reader.scale = reader.scale, None
+            try:
+                plain, _ = _read(ocr, gray, False)
+            finally:
+                reader.scale = scale
+            other = ocr_sums.lift(gray, plain.lines)
+            if len(other[0]) > len(found):
+                found, rest, left = other
+        if not found:
+            return page, tables, [], left
+        again, its_tables = _read(ocr, rest, False)
+    except Exception:
+        return page, tables, [], False  # The page itself was read.
+
+    def letters(lines) -> int:
+        return sum(len(_LETTER.findall(line.text)) for line in lines)
+
+    if letters(again.lines) < 0.95 * letters(page.lines):
+        return page, tables, [], True
+    return again, its_tables, found, True
+
+
+# Whether the page `read_page` read last has an exercise in columns.
+last_page_has_sums = [False]
 
 
 def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
     """(Markdown, doubtful) of one page image, read the right way round, or
     turned by `turn` quarter turns when that is given."""
+    last_page_has_sums[0] = False
     if turn is not None:
         page, tables = _read(ocr, _turned(gray, turn), False)
     else:
@@ -119,19 +163,35 @@ def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
                 if _sure_letters(candidate[0]) > score:
                     best, best_turn, score = candidate, other, _sure_letters(candidate[0])
             (page, tables), turn = best, best_turn
+    if hasattr(ocr, "fractions"):
+        ocr.fractions.reading = page.fractions
 
+    unsure = is_doubtful(page)
+    first = page
+    page, tables, sums, last_page_has_sums[0] = _without_sums(ocr, _turned(gray, turn), page, tables)
+    if hasattr(ocr, "fractions"):
+        ocr.fractions.reading = page.fractions
     markdown = page.markdown or ""
     if tables:
         markdown = ocr_tables.rebuild(_turned(gray, turn), page, tables, markdown)
     markdown = _drop_ornament_headings(markdown, page.lines)
     if "<table>" in markdown:
         markdown = _untangle_columns(ocr, _turned(gray, turn), page, markdown)
+    if sums:
+        markdown = ocr_sums.keep_labels(ocr_sums.insert(markdown, page, sums), page, first)
     if turn:
         # The book's own title and introduction stay upright above an article
         # printed sideways; the turned reading cannot see them.
         upright = _upright_lines(ocr(gray, False), markdown)
         markdown = "\n\n".join(upright + [markdown])
-    return markdown, is_doubtful(page)
+        if hasattr(ocr, "fractions"):
+            ocr.fractions.reading = page.fractions
+    return markdown, unsure
+
+
+# Pages of the last `read_pdf` that show more stacked fractions than were read.
+lost_fractions: set[int] = set()
+_WRITTEN_FRACTION = re.compile(r"\d\s*[/\u2044]\s*\d|\\frac|[\u00bc-\u00be\u2150-\u215e]")
 
 
 def _upright_lines(page, markdown: str) -> list[str]:
@@ -297,6 +357,10 @@ def _column_text(ocr, gray, lines, bbox) -> str | None:
     return "\n\n".join(out)
 
 
+# 1-based pages of the PDF `read_pdf` read last that have such an exercise.
+sum_pages: set[int] = set()
+
+
 def read_pdf(
     converter, path: str, page_numbers: list[int] | None = None
 ) -> tuple[list[str], list[int], list[str]]:
@@ -311,10 +375,14 @@ def read_pdf(
         _recorder = ocr_tables.Recorder()
         _recorder.install()
 
+    fractions = ocr_fractions.Reader(converter.ocr)
+
     def image(index: int):
         page = document[index]
-        return _render(page, converter.page_scale(page))
+        fractions.scale = converter.page_scale(page)
+        return _render(page, fractions.scale)
 
+    sum_pages.clear()
     pages: list[str] = []
     layers: list[str] = []
     doubtful: set[int] = set()
@@ -324,6 +392,7 @@ def read_pdf(
         if page_numbers is not None
         else list(range(len(document)))
     )
+    lost_fractions.clear()
     progress.update(0, len(selected))
     try:
         for done, index in enumerate(selected, start=1):
@@ -333,8 +402,13 @@ def read_pdf(
                 layers.append("")
             try:
                 markdown, unsure = read_page(converter.ocr, image(index))
+                written = len(_WRITTEN_FRACTION.findall(markdown))
+                if fractions.reading.unsure or fractions.reading.shown > written:
+                    lost_fractions.add(index + 1)
             except Exception:
                 markdown, unsure = "", True
+            if last_page_has_sums[0]:
+                sum_pages.add(index + 1)
             pages.append(markdown)
             if unsure:
                 doubtful.add(index + 1)
@@ -370,3 +444,4 @@ def _reread_lost_pages(ocr, image, pages: list[str], layers: list[str], doubtful
             if missing < fewest:
                 fewest, pages[index] = missing, markdown
                 (doubtful.add if unsure else doubtful.discard)(match.number)
+                (sum_pages.add if last_page_has_sums[0] else sum_pages.discard)(match.number)

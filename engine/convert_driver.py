@@ -52,6 +52,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from collections import Counter
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
@@ -59,6 +60,11 @@ from html.parser import HTMLParser
 # Sibling modules (diagnostics, font_learning) must import even when the
 # interpreter is started with -I, which leaves the script's folder off the path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# onnxruntime (OCR, and markitdown's file-type detection) sends usage events to
+# Microsoft over HTTPS by default. Only this, set before it loads, stops all of
+# it; its Python switch comes after the first event. Child processes inherit it.
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 
 import progress  # noqa: E402
 
@@ -83,11 +89,11 @@ _PAGE_NUMBER_PATTERN = re.compile(r"p\.(\d+)")
 _MAX_PAGE_RANGES_SHOWN = 8
 
 
-def _format_pages(pages: list[int]) -> str:
+def _format_pages(pages: list[int], most: int = _MAX_PAGE_RANGES_SHOWN) -> str:
     """
     `[3]` -> "page 3"; `[3, 5, 6, 7]` -> "pages 3, 5-7". Runs of consecutive
-    pages are collapsed, and a long list is cut after
-    `_MAX_PAGE_RANGES_SHOWN` ranges so one warning cannot fill the card.
+    pages are collapsed, and a long list is cut after `most` ranges so one
+    warning cannot fill the card.
     """
     ranges: list[tuple[int, int]] = []
     for page in sorted(set(pages)):
@@ -97,7 +103,7 @@ def _format_pages(pages: list[int]) -> str:
             ranges.append((page, page))
     shown = [
         str(first) if first == last else f"{first}\u2013{last}"
-        for first, last in ranges[:_MAX_PAGE_RANGES_SHOWN]
+        for first, last in ranges[:most]
     ]
     text = ", ".join(shown)
     hidden = len(ranges) - len(shown)
@@ -669,6 +675,14 @@ def _rejected_ocr_warning(candidate: str) -> str:
         f"it has {len(_mostly_empty_table_rows(candidate))} almost empty table rows, "
         "a sign of broken tables. Where the text here looks wrong, compare it with "
         "the original."
+    )
+
+
+def _lost_fractions_warning(pages: list[int]) -> str:
+    return (
+        "Fractions written one number above the other could not all be read with "
+        f"certainty on {_format_pages(pages, len(pages))}. Some may be missing or wrong there (4\u00bd "
+        "as 42). Check them against the original."
     )
 
 
@@ -2296,7 +2310,8 @@ def _locate_indra_model_dir() -> str | None:
 def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
     """Child-process side of `_read_with_indra`: OCRs every page of `path`
     and prints {"pages": [markdown, ...], "doubtful": [page number, ...],
-    "layers": [hidden text, ...]} (see ocr_pages.read_pdf).
+    "layers": [hidden text, ...], "sums": [page number, ...]} (see
+    ocr_pages.read_pdf).
     Any failure is a non-zero exit."""
     _exit_when_parent_dies()
     _make_opencv_resize_safe()
@@ -2319,6 +2334,8 @@ def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
             "page_numbers": page_numbers or list(range(1, len(pages) + 1)),
             "doubtful": doubtful,
             "layers": layers,
+            "sums": sorted(ocr_pages.sum_pages),
+            "lost_fractions": sorted(ocr_pages.lost_fractions),
         },
         sys.stdout,
         ensure_ascii=False,
@@ -2490,8 +2507,12 @@ _display_font_repairs: dict[str, str] = {}
 _DOUBTFUL_PAGE_SHARE = 0.05
 # Text of the pages the OCR itself was unsure of, by page number.
 _doubtful_pages: dict[int, str] = {}
+# Pages whose image shows more stacked fractions than their text has.
+_fraction_pages: set[int] = set()
 # The scan's own hidden text, page by page; [] when there is none to be trusted.
 _hidden_text: list[str] = []
+# 1-based pages of the last PDF read by Indra with an exercise in columns.
+_scanned_sum_pages: list[int] = []
 
 
 def _ayin_tsadi_twins(word: str) -> list[str]:
@@ -2667,6 +2688,9 @@ def _read_with_indra(path: str) -> str | None:
     numbered = _prepared_indra_pages(reading, repair_display=True)
     chunks = [chunk for _number, chunk in numbered]
     _hidden_text[:] = reading.get("layers") or []
+    _scanned_sum_pages[:] = reading.get("sums") or []
+    _fraction_pages.clear()
+    _fraction_pages.update(reading.get("lost_fractions", []))
     _doubtful_pages.clear()
     _doubtful_pages.update(
         (number, dict(numbered).get(number, ""))
@@ -2988,21 +3012,6 @@ def _run_markitdown(path: str) -> str | None:
 _AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".mp4")
 
 
-def _disable_onnxruntime_telemetry() -> None:
-    """
-    `markitdown` loads onnxruntime (file-type detection), whose Microsoft
-    telemetry layer tries to persist a device ID and dispatches events from
-    background threads. This app is offline and private, so switch it off.
-    It is also the source of an exit-time abort (see the end of this file).
-    """
-    try:
-        import onnxruntime
-
-        onnxruntime.disable_telemetry_events()
-    except Exception:
-        pass
-
-
 def _record_diagnostics(path: str, outcome: str, warnings: list[str], route: list[str]) -> None:
     """Appends a content-free entry to the local problem log; see diagnostics.py."""
     try:
@@ -3105,6 +3114,158 @@ def _check_reading_order(path: str, route: list[str]) -> tuple[str | None, bool]
     )
 
 
+# A vowel under a final letter (ך and its two vowels aside) and a pointed letter
+# standing alone are not Hebrew: a point went to the wrong letter, or cut a word.
+# The range skips the maqaf (U+05BE), or every `ל־450` counts as a torn point.
+_TORN_POINT_RE = re.compile(
+    "[םןףץ]\u05bc?[\u05b0-\u05bb]"
+    "|(?<![\u0591-\u05ea'\"\u05f3\u05f4])[א-ת][\u05b0-\u05bd\u05bf\u05c1\u05c2\u05c7]+(?![\u0591-\u05ea'\"\u05f3\u05f4.)])"
+)
+# Measured on 40 transcribed pages: 0-1 in the originals, 4 and 13 where the
+# points were torn.
+_MIN_TORN_POINTS = 4
+_MIN_TORN_POINT_SHARE = 0.015
+
+
+def _pages_with_torn_points(pages: list[tuple[int, str]]) -> list[int]:
+    torn = []
+    for number, chunk in pages:
+        chunk = unicodedata.normalize("NFD", chunk)
+        marks = len(re.findall("[א-ת]\u05bc?[\u05b0-\u05bb]", chunk))
+        faults = len(_TORN_POINT_RE.findall(chunk))
+        if faults >= _MIN_TORN_POINTS and faults >= _MIN_TORN_POINT_SHARE * marks:
+            torn.append(number)
+    return torn
+
+
+# A picture over this share of a page, with fewer letters than this in the
+# result, is a scan whose few words of text layer hid that it was not read.
+_COVERED_SHARE = 0.9
+_LITTLE_TEXT_LETTERS = 150
+
+
+def _covered_pages(path: str, numbers: list[int] | None = None) -> set[int]:
+    """The pages of the PDF (all, or those in `numbers`) that one picture fills."""
+    import pypdfium2
+
+    covered = set()
+    document = pypdfium2.PdfDocument(path)
+    try:
+        for number in numbers or range(1, len(document) + 1):
+            page = document[number - 1]
+            try:
+                width, height = page.get_size()
+                for picture in page.get_objects(
+                    filter=[pypdfium2.raw.FPDF_PAGEOBJ_IMAGE], max_depth=4
+                ):
+                    box = getattr(picture, "get_bounds", None) or picture.get_pos
+                    left, bottom, right, top = box()
+                    across = min(right, width) - max(left, 0)
+                    down = min(top, height) - max(bottom, 0)
+                    if across > 0 and down > 0 and across * down >= _COVERED_SHARE * width * height:
+                        covered.add(number)
+                        break
+            finally:
+                page.close()
+    finally:
+        document.close()
+    return covered
+
+
+_SCAN_SAMPLE_PAGES = 6
+_SCAN_MIN_LETTERS = 100
+
+
+def _is_hebrew_scan(path: str) -> bool:
+    """
+    Whether the pages are pictures of Hebrew text, whatever text lies under them.
+
+    Asked only of a PDF whose own text holds next to no Hebrew. That text need
+    not come from the document: macOS writes its own OCR under the pages of a
+    PDF it saves, and it cannot read Hebrew. A 96-page Hebrew workbook carried
+    `CCLL L, ULK SXILL` and Thai letters, and was taken for a foreign book. The
+    page images are the only independent witness, so a few of them are read.
+    """
+    try:
+        count = _page_count(path)
+        sample = [i + 1 for i in _evenly_spaced_indices(count, _SCAN_SAMPLE_PAGES)]
+        covered = sorted(_covered_pages(path, sample))
+    except Exception:
+        return False  # unreadable: the conversion itself will say so
+    if not covered or 2 * len(covered) < len(sample):
+        return False
+    pages, _doubtful = _read_indra_pages(path, covered)
+    letters = [ch for _number, chunk in pages for ch in chunk if ch.isalpha()]
+    hebrew = sum(_HEBREW_BLOCK_START <= ord(ch) <= _HEBREW_BLOCK_END for ch in letters)
+    return len(letters) >= _SCAN_MIN_LETTERS and 2 * hebrew > len(letters)
+
+
+def _picture_pages_with_little_text(
+    covered: set[int], pages: list[tuple[int, str]]
+) -> list[int]:
+    letters: Counter[int] = Counter()
+    for number, chunk in pages:
+        letters[number] += sum(ch.isalpha() for ch in chunk)
+    return sorted(n for n in covered & set(letters) if letters[n] < _LITTLE_TEXT_LETTERS)
+
+
+def _sum_pages(kind: str) -> list[int]:
+    """Pages the PDF converter read with a sum in columns it could not lay out
+    ("unaligned"), or with what may be one ("possible")."""
+    try:
+        from markitdown.converters import _pdf_converter
+    except Exception:
+        return []
+    return sorted(set(getattr(_pdf_converter, f"last_{kind}_sum_pages", [])))
+
+
+def _check_silent_damage(path: str, route: list[str]) -> list[str]:
+    """Warnings for damage that leaves the words, or the little text there is, in place."""
+    pages = _current_pages()
+    if not pages:
+        return []
+    found = []
+    torn = _pages_with_torn_points(pages)
+    if torn:
+        found.append(
+            f"Vowel points stand on the wrong letter, or cut a word, on {_format_pages(torn)}. "
+            "Compare with the original."
+        )
+    if "indra" in route:
+        if _scanned_sum_pages:
+            found.append(
+                f"Exercises written in columns on {_format_pages(_scanned_sum_pages)} were read from "
+                "a picture. A digit, a sign or a column may be wrong. Compare with the original."
+            )
+    else:
+        sums = _sum_pages("unaligned")
+        if sums:
+            found.append(
+                f"An exercise written in columns (such as a long division) on {_format_pages(sums)} "
+                "may have lost its columns or its sign. Compare with the original."
+            )
+        possible = _sum_pages("possible")
+        if possible:
+            found.append(
+                f"There may be an exercise in columns on {_format_pages(possible)}, without a rule "
+                "or an operation sign. If there is, its columns are lost. Compare with the original."
+            )
+        try:
+            unread = _picture_pages_with_little_text(_covered_pages(path), pages)
+        except Exception:
+            unread = []  # An extra check: a finished conversion must not fail over it.
+        if unread:
+            one = len(unread) == 1
+            found.append(
+                _format_pages(unread).capitalize()
+                + (" is a picture" if one else " are pictures")
+                + " with little text of "
+                + ("its" if one else "their")
+                + " own. What is written in the picture is not in the result."
+            )
+    return found
+
+
 def _missing_source_pages(path: str, text: str) -> set[int]:
     """PDF pages whose independent source reading finds substantial lost text.
 
@@ -3123,7 +3284,6 @@ def _missing_source_pages(path: str, text: str) -> set[int]:
 
 
 def main() -> int:
-    _disable_onnxruntime_telemetry()
     if len(sys.argv) == 3 and sys.argv[1] == _DOCLING_WORKER_FLAG:
         return _docling_worker(sys.argv[2])
     if len(sys.argv) in (3, 4) and sys.argv[1] == _INDRA_WORKER_FLAG:
@@ -3184,6 +3344,8 @@ def main() -> int:
 
     use_docling = False
     docling_failed = False
+    # The reading of the page images, when they are Hebrew and the text is not.
+    scan_text: str | None = None
     alpha_count = 0
     if path.lower().endswith(".pdf"):
         hebrew_count, alpha_count = _sample_pdf_letters(path)
@@ -3194,6 +3356,14 @@ def main() -> int:
                 progress.begin(_page_count(path), layout=use_docling)
             except Exception:
                 pass  # unreadable: the conversion below says so
+        if use_docling and _is_hebrew_scan(path):
+            progress.drop("layout")
+            scan_text = _read_with_indra(path)
+        progress.finish()
+        if scan_text is not None:
+            # Neither docling nor the text layer has anything to add, and the
+            # checks below must not hold that text against this one.
+            text, use_docling, ocr_derived = scan_text, False, True
 
     if use_docling:
         progress.start("layout")
@@ -3344,18 +3514,18 @@ def main() -> int:
     # the end, so it could prove that pages had lost text but was too late to
     # trigger the page-image recovery intended to repair exactly that failure.
     completeness_ocr_pages: set[int] = set()
-    if path.lower().endswith(".pdf"):
+    if path.lower().endswith(".pdf") and scan_text is None:
         completeness_ocr_pages = _missing_source_pages(path, text)
         if completeness_ocr_pages:
             needs_confirmation = True
 
-    if needs_confirmation and path.lower().endswith(".pdf"):
+    if (needs_confirmation or scan_text is not None) and path.lower().endswith(".pdf"):
         # Nothing the text layer offers validates: read the page images. Kept
         # only when it validates clean, or (for a text layer that decoded to
         # damaged Hebrew) when it is measurably cleaner than what we had; a
         # scan read as Latin noise has no Hebrew to measure, so there only a
         # clean validation counts.
-        ocr_text = _read_with_indra(path)
+        ocr_text = scan_text if scan_text is not None else _read_with_indra(path)
         merged = None
         if ocr_text is not None and not ocr_derived:
             structural_recovery = bool(
@@ -3417,10 +3587,32 @@ def main() -> int:
                 warnings.append(_rejected_ocr_warning(ocr_text))
             if not regresses and (
                 not ocr_needs
+                or scan_text is not None
                 or (not ocr_derived and _badness(ocr_text) < _badness(text))
             ):
+                # Squared paper and the lines of a graph are read as tables. Not
+                # before the choice above: torn tables count against an OCR
+                # that competes with a sound text.
+                # The other pages of a merged result kept the text layer's reading.
+                from_images = [
+                    (number, chunk)
+                    for number, chunk in _current_pages()
+                    if merged is None or chunk.strip() in merged
+                ]
+                lost_fractions = sorted(_fraction_pages & {n for n, _chunk in from_images})
+                ocr_text, _pages, recovered = _recover_sparse_layout_pages(
+                    ocr_text, from_images
+                )
+                if recovered:
+                    undone_grids.update(recovered)
+                    ocr_warnings, ocr_needs = _validate(ocr_text)
                 text, warnings, needs_confirmation = ocr_text, ocr_warnings, ocr_needs
                 route.append("indra")
+                if lost_fractions:
+                    # One page is worth a note; a maths book full of them is not right.
+                    if len(lost_fractions) > _DOUBTFUL_PAGE_SHARE * len(_current_pages()):
+                        needs_confirmation = True
+                    ocr_warnings.append(_lost_fractions_warning(lost_fractions))
                 # Not in _validate: only the OCR knows how sure it was.
                 unsure = [n for n, chunk in _doubtful_pages.items() if chunk in text]
                 if unsure:
@@ -3505,6 +3697,7 @@ def main() -> int:
             # An extra check: a finished conversion must not fail over it.
             warnings.append("The helper files could not be compared with the result.")
     if path.lower().endswith(".pdf"):
+        warnings[:0] = _check_silent_damage(path, route)
         order_warning, unreadable = _check_reading_order(path, route)
         if order_warning:
             warnings.insert(0, order_warning)

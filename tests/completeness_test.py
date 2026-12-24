@@ -72,5 +72,29 @@ check(
 _, _, warning = report(BODY, "אחת שתיים שלוש ארבע חמש")
 check("the warning lists every missing example", all(w in warning for w in ["שש", "שבע", "שמונה"]), warning)
 
+
+def pdf_report(pages, markdown):
+    """The verdict on a PDF whose second reading is `pages`."""
+    kept = completeness._READERS[".pdf"]
+    completeness._READERS[".pdf"] = ("page", lambda path: pages)
+    try:
+        coverage = completeness.measure("source.pdf", markdown)
+    finally:
+        completeness._READERS[".pdf"] = kept
+    assert not coverage.unjudged, "the page was not compared at all"
+    return coverage.missing
+
+
+# Long enough for a page with two joined numbers to stay a usable reference.
+LINE = " ".join(["אחת שתיים שלוש ארבע חמש שש שבע שמונה תשע עשר עוד מילים כאן בשביל האורך"] * 4)
+check("a number joined to a Hebrew prefix is not a lost word",
+      pdf_report([LINE + " 50ל 100ה"], LINE + " ל־50 ה־100") == 0)
+check("a number that is gone still is", pdf_report([LINE + " 509ל"], LINE + " ל־") == 1)
+check("a word the second reading cut is not lost",
+      pdf_report([LINE + " היק פי"], LINE + " היקפי") == 0)
+check("two words that are gone still are", pdf_report([LINE + " היק פי"], LINE) == 2)
+bodies = [LINE.replace("אחת", w) for w in ("כחול", "אדום", "ירוק", "צהוב")]
+check("a footer on three of four pages is furniture",
+      pdf_report([bodies[0]] + [b + "\nhttp ymath haifa" for b in bodies[1:]], " ".join(bodies)) == 0)
 print(f"\n{len(failures)} failure(s)" if failures else "\nall passed")
 sys.exit(1 if failures else 0)
