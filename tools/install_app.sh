@@ -102,6 +102,10 @@ verify_bundle() {
         || fail "$label: missing Contents/Resources/ocr_fractions.py"
     [[ -f "$app/Contents/Resources/ocr_exercises.py" ]] \
         || fail "$label: missing Contents/Resources/ocr_exercises.py"
+    [[ -f "$app/Contents/Resources/ocr_tilted.py" ]] \
+        || fail "$label: missing Contents/Resources/ocr_tilted.py"
+    [[ -f "$app/Contents/Resources/ocr_marks.py" ]] \
+        || fail "$label: missing Contents/Resources/ocr_marks.py"
     [[ -f "$app/Contents/Resources/picture_text.py" ]] \
         || fail "$label: missing Contents/Resources/picture_text.py"
     [[ -f "$app/Contents/Resources/second_reading.py" ]] \

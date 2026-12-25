@@ -63,7 +63,7 @@ _KINDS = [
     ("backwards_xml", r"Hebrew in this file was stored backwards"),
     ("helper_file", r"[Tt]he helper files? "),
     ("damaged_first_pass", r"first conversion of this file looked damaged"),
-    ("slide_pictures", r"from (?:them with offline text|the pictures on slides?)"),
+    ("slide_pictures", r"from (?:them with offline text|the pictures on slides?)|in the pictures on slides?"),
     ("read_by_ocr", r"read from its image with offline"),
 ]
 

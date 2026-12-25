@@ -255,6 +255,15 @@ def test_an_exercise_in_digits_is_not_an_empty_slide(folder):
         driver._run_worker_subprocess, driver._locate_indra_model_dir = kept
 
 
+def test_lettering_left_out_is_named_by_its_slide(folder):
+    import diagnostics
+
+    page = {"pages": ["מה למדנו היום בשיעור"] * 2, "doubtful": [], "left_out": [2]}
+    told = [w for w in read_deck(folder, 2, page)[1] if "was left out" in w]
+    assert len(told) == 1 and "on slide 3 " in told[0], told
+    assert diagnostics.classify(told)[0] == ["slide_pictures"]
+
+
 def test_notes_stay_last(folder):
     import slide_pictures
 

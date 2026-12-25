@@ -21,8 +21,10 @@ _OWN_WORDS = 3
 # Pictures that all stand within less of the slide than this are an icon or a logo.
 # Taken together: in handwriting every stroke is a small picture of its own.
 _MIN_COVER = 0.03
-# The width of a drawn slide. About 200 dots per inch of a wide slide.
+# The width of a drawn slide, and dots to an inch. The OCR draws pages at the same
+# density, so it sees these very dots: drawn anew at another, small letters blur.
 _WIDTH = 2400
+_DENSITY = 200
 _WORD = re.compile(r"[^\W\d_]{2,}")
 _WORD_OR_NUMBER = re.compile(r"[^\W\d_]{2,}|\d+")
 _EXERCISE = re.compile(r"\d\s*[-+=×÷·:*/\u2212\u2013]")
@@ -139,7 +141,7 @@ def draw(path: str, target: str) -> dict[int, bool]:
     if pages:
         pages[0].save(
             target, "PDF", save_all=True, append_images=pages[1:],
-            resolution=_WIDTH / (width / 914400),
+            resolution=_DENSITY, quality=95, subsampling=0,
         )
     return slides
 

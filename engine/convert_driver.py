@@ -2127,6 +2127,7 @@ _INDRA_WORKER_FLAG = "--indra-worker"
 # Fewer words than this on a slide that is a picture are a label, or noise.
 _MIN_SLIDE_WORDS = 3
 _PICTURES_ONLY = "--pictures-only"
+_SLIDES = "--slides"
 
 
 def _convert_via_docling_subprocess(path: str) -> str:
@@ -2352,7 +2353,8 @@ def _locate_indra_model_dir() -> str | None:
 
 
 def _indra_worker(
-    path: str, page_numbers: list[int] | None = None, pictures_only: bool = False
+    path: str, page_numbers: list[int] | None = None, pictures_only: bool = False,
+    slides: bool = False,
 ) -> int:
     """Child-process side of `_read_with_indra`: OCRs every page of `path`
     and prints {"pages": [markdown, ...], "doubtful": [page number, ...],
@@ -2370,7 +2372,7 @@ def _indra_worker(
             path=model_dir, mode="ocr", threads=max(1, (os.cpu_count() or 2) - 1)
         )
         pages, doubtful, layers = ocr_pages.read_pdf(
-            converter, path, page_numbers=page_numbers, pictures_only=pictures_only
+            converter, path, page_numbers=page_numbers, pictures_only=pictures_only, slides=slides
         )
     except Exception:
         return 1
@@ -2383,6 +2385,7 @@ def _indra_worker(
             "sums": sorted(ocr_pages.sum_pages),
             "lost_fractions": sorted(ocr_pages.lost_fractions),
             "unsure_exercises": sorted(ocr_pages.unsure_exercises),
+            "left_out": sorted(ocr_pages.left_out),
         },
         sys.stdout,
         ensure_ascii=False,
@@ -3080,7 +3083,7 @@ def _read_slide_pictures(path: str, text: str) -> tuple[str, list[str], bool]:
         if importlib.util.find_spec("indra_ocr") is not None and _locate_indra_model_dir():
             try:
                 progress.start("ocr", len(slides))
-                reading = _run_worker_subprocess(_INDRA_WORKER_FLAG, drawn)
+                reading = _run_worker_subprocess(_INDRA_WORKER_FLAG, drawn, _SLIDES)
                 for page, chunk in _prepared_indra_pages(reading, repair_display=False):
                     if len(re.findall(r"[^\W\d_]{2,}", chunk)) >= _MIN_SLIDE_WORDS:
                         read[slides[page - 1]] = chunk
@@ -3103,6 +3106,12 @@ def _read_slide_pictures(path: str, text: str) -> tuple[str, list[str], bool]:
         warnings.append(
             f"No reliable text could be read from the pictures on {named(unread)}. "
             "If something is written there, it is missing or wrong in the result."
+        )
+    left_out = {slides[page - 1] for page in reading.get("left_out", [])} & set(read) - unread
+    if left_out:
+        warnings.append(
+            f"Small lettering, or marks such as ticks in a table, in the pictures on {named(left_out)} "
+            "could not be read and was left out. Compare with the original."
         )
     # The OCR's own doubts, on the slides whose text was kept.
     for kind, warn in (
@@ -3496,10 +3505,12 @@ def main() -> int:
     if len(sys.argv) in (3, 4, 5) and sys.argv[1] == _INDRA_WORKER_FLAG:
         pages = (
             [int(value) for value in sys.argv[3].split(",") if value.isdecimal()]
-            if len(sys.argv) > 3
+            if len(sys.argv) > 3 and sys.argv[3] != _SLIDES
             else None
         )
-        return _indra_worker(sys.argv[2], pages, sys.argv[4:] == [_PICTURES_ONLY])
+        return _indra_worker(
+            sys.argv[2], pages, sys.argv[4:] == [_PICTURES_ONLY], sys.argv[3:] == [_SLIDES]
+        )
 
     if len(sys.argv) in (4, 5) and sys.argv[1] == "--export-images":
         import image_export

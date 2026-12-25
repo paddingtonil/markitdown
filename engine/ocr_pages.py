@@ -28,6 +28,7 @@ import ocr_exercises
 import ocr_fractions
 import ocr_sums
 import ocr_tables
+import ocr_tilted
 import progress
 import second_reading
 
@@ -111,6 +112,8 @@ def _read(ocr, gray, *options):
         page.fractions = ocr.fractions.reading
     if hasattr(ocr, "exercises"):
         page.exercises = ocr.exercises.reading()
+    if hasattr(ocr, "tilted"):
+        page.marks = ocr.tilted.table  # a page is tried at several turns
     return page, _recorder.tables if _recorder is not None else []
 
 
@@ -186,6 +189,9 @@ def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
     markdown = _drop_ornament_headings(markdown, page.lines)
     if "<table>" in markdown:
         markdown = _untangle_columns(ocr, _turned(gray, turn), page, markdown)
+    if hasattr(ocr, "tilted"):
+        markdown = ocr_tilted.keep_titles(markdown, page.blocks)
+        markdown = ocr.tilted.restore(markdown, page.marks)
     if sums:
         markdown = ocr_sums.keep_labels(ocr_sums.insert(markdown, page, sums), page, first)
     if turn:
@@ -198,6 +204,8 @@ def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
     if hasattr(ocr, "exercises"):
         # The doubts are those of the reading that was kept, not of the last turn tried.
         ocr.exercises.unsure = list(page.exercises[1])
+    if hasattr(ocr, "tilted"):
+        markdown = ocr.tilted.show_marks(markdown)
     return markdown, unsure
 
 
@@ -373,16 +381,20 @@ def _column_text(ocr, gray, lines, bbox) -> str | None:
 
 # 1-based pages of the PDF `read_pdf` read last that have such an exercise.
 sum_pages: set[int] = set()
+# Its slides with lettering that could not be read, and was left out.
+left_out: set[int] = set()
 
 
 def read_pdf(
-    converter, path: str, page_numbers: list[int] | None = None, pictures_only: bool = False
+    converter, path: str, page_numbers: list[int] | None = None, pictures_only: bool = False,
+    slides: bool = False,
 ) -> tuple[list[str], list[int], list[str]]:
     """(Markdown per page, numbers of the doubtful pages, hidden text per page)
     of a PDF. The hidden text is [] when there is none to be trusted. A page that
     fails comes back empty and doubtful; it does not end the document.
     `pictures_only` reads what stands in the pages' pictures, and not the text
-    that the PDF holds itself (picture_text.py)."""
+    that the PDF holds itself (picture_text.py). `slides` is for slides that are
+    pictures, where lines lean every way (ocr_tilted.py)."""
     import pypdfium2
     from indra_ocr.document import _render
 
@@ -391,6 +403,8 @@ def read_pdf(
         _recorder = ocr_tables.Recorder()
         _recorder.install()
 
+    # Under the other two: they paint over the page, and it reads what they leave.
+    tilted = ocr_tilted.Reader(converter.ocr) if slides else None
     fractions = ocr_fractions.Reader(converter.ocr)
     exercises = ocr_exercises.Reader(converter.ocr)
 
@@ -405,6 +419,7 @@ def read_pdf(
         return drawn
 
     sum_pages.clear()
+    left_out.clear()
     pages: list[str] = []
     layers: list[str] = []
     doubtful: set[int] = set()
@@ -430,6 +445,8 @@ def read_pdf(
                     lost_fractions.add(index + 1)
                 if exercises.unsure:
                     unsure_exercises.add(index + 1)
+                if tilted is not None and tilted.left_out:
+                    left_out.add(index + 1)
             except Exception:
                 markdown, unsure = "", True
             if last_page_has_sums[0]:
