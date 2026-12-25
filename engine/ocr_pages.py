@@ -13,7 +13,8 @@ faults of real books are visible only there or in the line boxes:
 3. An ornament between paragraphs read as a heading such as "80".
 
 Tables drawn with rules are put together again from their cells (ocr_tables.py),
-and exercises in columns from their digits (ocr_sums.py).
+exercises in columns from their digits (ocr_sums.py), and exercises along a
+line from the shapes of their numbers and signs (ocr_exercises.py).
 
 Confidence says nothing about text that was never seen. Where the scan has a
 hidden text layer, `read_pdf` also compares each page with it (second_reading.py)
@@ -23,6 +24,7 @@ and reads a page that lost text again.
 import re
 import statistics
 
+import ocr_exercises
 import ocr_fractions
 import ocr_sums
 import ocr_tables
@@ -83,9 +85,12 @@ def is_doubtful(page) -> bool:
 
 
 def _sure_letters(page) -> int:
+    # An exercise is read only the right way up, and on a page of handwriting it
+    # may be all that is sure.
+    exercises = getattr(page, "exercises", None)
     return sum(
         len(_LETTER.findall(line.text)) for line in page.lines if line.conf >= _SURE_LINE
-    )
+    ) + sum(4 * len(re.findall(r"\d", text)) for _box, text, _mark in (exercises[0] if exercises else ()))
 
 
 def _turned(gray, quarter_turns: int):
@@ -104,6 +109,8 @@ def _read(ocr, gray, *options):
     page = ocr(gray, *options)
     if hasattr(ocr, "fractions"):
         page.fractions = ocr.fractions.reading
+    if hasattr(ocr, "exercises"):
+        page.exercises = ocr.exercises.reading()
     return page, _recorder.tables if _recorder is not None else []
 
 
@@ -174,6 +181,8 @@ def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
     markdown = page.markdown or ""
     if tables:
         markdown = ocr_tables.rebuild(_turned(gray, turn), page, tables, markdown)
+    if hasattr(ocr, "exercises"):
+        markdown = ocr.exercises.restore(markdown, page.exercises)
     markdown = _drop_ornament_headings(markdown, page.lines)
     if "<table>" in markdown:
         markdown = _untangle_columns(ocr, _turned(gray, turn), page, markdown)
@@ -186,11 +195,16 @@ def read_page(ocr, gray, turn: int | None = None) -> tuple[str, bool]:
         markdown = "\n\n".join(upright + [markdown])
         if hasattr(ocr, "fractions"):
             ocr.fractions.reading = page.fractions
+    if hasattr(ocr, "exercises"):
+        # The doubts are those of the reading that was kept, not of the last turn tried.
+        ocr.exercises.unsure = list(page.exercises[1])
     return markdown, unsure
 
 
 # Pages of the last `read_pdf` that show more stacked fractions than were read.
 lost_fractions: set[int] = set()
+# Its pages with an exercise that was not read the same way twice.
+unsure_exercises: set[int] = set()
 _WRITTEN_FRACTION = re.compile(r"\d\s*[/\u2044]\s*\d|\\frac|[\u00bc-\u00be\u2150-\u215e]")
 
 
@@ -362,11 +376,13 @@ sum_pages: set[int] = set()
 
 
 def read_pdf(
-    converter, path: str, page_numbers: list[int] | None = None
+    converter, path: str, page_numbers: list[int] | None = None, pictures_only: bool = False
 ) -> tuple[list[str], list[int], list[str]]:
     """(Markdown per page, numbers of the doubtful pages, hidden text per page)
     of a PDF. The hidden text is [] when there is none to be trusted. A page that
-    fails comes back empty and doubtful; it does not end the document."""
+    fails comes back empty and doubtful; it does not end the document.
+    `pictures_only` reads what stands in the pages' pictures, and not the text
+    that the PDF holds itself (picture_text.py)."""
     import pypdfium2
     from indra_ocr.document import _render
 
@@ -376,11 +392,17 @@ def read_pdf(
         _recorder.install()
 
     fractions = ocr_fractions.Reader(converter.ocr)
+    exercises = ocr_exercises.Reader(converter.ocr)
 
     def image(index: int):
         page = document[index]
-        fractions.scale = converter.page_scale(page)
-        return _render(page, fractions.scale)
+        fractions.scale = exercises.scale = converter.page_scale(page)
+        drawn = _render(page, fractions.scale)
+        if pictures_only:
+            import picture_text
+
+            drawn = picture_text.only_pictures(page, drawn, fractions.scale)
+        return drawn
 
     sum_pages.clear()
     pages: list[str] = []
@@ -393,6 +415,7 @@ def read_pdf(
         else list(range(len(document)))
     )
     lost_fractions.clear()
+    unsure_exercises.clear()
     progress.update(0, len(selected))
     try:
         for done, index in enumerate(selected, start=1):
@@ -405,6 +428,8 @@ def read_pdf(
                 written = len(_WRITTEN_FRACTION.findall(markdown))
                 if fractions.reading.unsure or fractions.reading.shown > written:
                     lost_fractions.add(index + 1)
+                if exercises.unsure:
+                    unsure_exercises.add(index + 1)
             except Exception:
                 markdown, unsure = "", True
             if last_page_has_sums[0]:

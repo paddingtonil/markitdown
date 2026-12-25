@@ -54,11 +54,16 @@ _KINDS = [
     ("unaligned_sums", r"exercise written in columns"),
     ("scanned_sums", r"[Ee]xercises written in columns on .* were read from a picture"),
     ("lost_fractions", r"Fractions written one number above the other"),
+    ("unsure_exercises", r"Some exercises could not be read with certainty"),
+    ("formula_letters", r"Letters in the formulas on"),
+    ("picture_text", r"^Text inside pictures on "),
+    ("unread_picture_text", r"^There is text inside pictures on "),
     ("possible_sums", r"may be an exercise in columns"),
     ("little_text", r"with little text of (its|their) own"),
     ("backwards_xml", r"Hebrew in this file was stored backwards"),
     ("helper_file", r"[Tt]he helper files? "),
     ("damaged_first_pass", r"first conversion of this file looked damaged"),
+    ("slide_pictures", r"from (?:them with offline text|the pictures on slides?)"),
     ("read_by_ocr", r"read from its image with offline"),
 ]
 

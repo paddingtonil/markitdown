@@ -80,8 +80,16 @@ class Coverage:
         return sum(unit.missing for unit in self.units)
 
 
+# A Greek letter beside another letter or a digit is a sign (a triangle's delta,
+# 40 pi). Word can store it as a symbol, which the second reading does not have.
+_GREEK_SIGN = re.compile(
+    "(?<=[\u0370-\u03ff])(?=[^\\W_\u0370-\u03ff])|(?<=[^\\W_\u0370-\u03ff])(?=[\u0370-\u03ff])"
+)
+
+
 def words(text: str) -> list[str]:
     text = _MARKS.sub("", unicodedata.normalize("NFKC", text))
+    text = _GREEK_SIGN.sub(" ", text)
     return _WORD.findall(text.lower())
 
 
@@ -104,6 +112,29 @@ def _pdf_units(path: str) -> list[str]:
         document.close()
 
 
+# The converter writes an equation as $LaTeX$. A command is not part of the
+# number before it (`5x\\right`), and names of layout are no words of the source.
+_EQUATION = re.compile(r"\$\$[^$\n]+\$\$|\$[^$\n]+\$")
+_LAYOUT_COMMAND = re.compile(r"\\(?:left|right|frac|sqrt|times|cdot|div|pm)(?![a-zA-Z])")
+# The same number and letter are one run or two in Word (15x, 15 and x squared).
+_NUMBER_BESIDE_LETTER = re.compile(r"(?<=\d)(?=[^\W\d_])|(?<=[^\W\d_])(?=\d)")
+
+
+def _equation_parts(match: re.Match) -> str:
+    text = _LAYOUT_COMMAND.sub(" ", match.group()).replace("\\", " ")
+    return _NUMBER_BESIDE_LETTER.sub(" ", text)
+
+
+# Not a picture: its description is no part of the word beside it.
+_LINK = re.compile(r"(?<!!)\[([^\[\]\n]*)\]\([^)\n]*\)")
+
+_MATH = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+
+
+# What a paragraph is read from: text, and what stands between two texts.
+_XML_PIECES = ("{*}t", "{*}br", "{*}cr", "{*}tab", "{*}sym", "{*}blip", "{*}imagedata")
+
+
 def _xml_paragraphs(data: bytes) -> str:
     """Text of an Office XML part, one line per paragraph. Runs inside a
     paragraph are joined directly: Word often splits one word across runs."""
@@ -115,14 +146,26 @@ def _xml_paragraphs(data: bytes) -> str:
     for fallback in list(root.iter("{*}Fallback")):
         fallback.getparent().remove(fallback)
     for paragraph in root.iter("{*}p"):
-        lines.append(
-            "".join(
-                node.text or ""
-                for node in paragraph.iter("{*}t")
-                # a text box's paragraphs sit inside another; count them once
-                if next(node.iterancestors("{*}p")) is paragraph
-            )
-        )
+        line, previous = "", None
+        for node in paragraph.iter(*_XML_PIECES):
+            # a text box's paragraphs sit inside another; count them once
+            if next(node.iterancestors("{*}p")) is not paragraph:
+                continue
+            # The parts of an equation are apart: 1 over 10 is not 110. The runs
+            # of one part, and those of the plain text, belong together.
+            if not node.tag.endswith("}t"):
+                line += " "  # a break, a sign or a picture, between two words
+                continue
+            part = node.getparent().getparent() if node.tag.startswith(_MATH) else None
+            if part is not previous:
+                line += " "
+            piece = node.text or ""
+            if part is not None:
+                # with the last character of the run before it, `3` and `a`
+                piece = _NUMBER_BESIDE_LETTER.sub(" ", line[-1:] + piece)
+                line = line[:-1]
+            line, previous = line + piece, part
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -207,17 +250,21 @@ def _without_furniture(texts: list[str]) -> list[str]:
 
 
 def measure(
-    path: str, markdown: str, helper_pages: dict[int, str] | None = None
+    path: str,
+    markdown: str,
+    helper_pages: dict[int, str] | None = None,
+    source: list[str] | None = None,
 ) -> Coverage | None:
     """Returns None when this file type has no independent reading to compare
     with, or the source cannot be read. `helper_pages` (helper_files.py) stand
-    in for the pages the second reading says nothing usable about."""
+    in for the pages the second reading says nothing usable about. `source` is
+    the second reading, when the caller has it."""
     suffix = path[path.rfind("."):].lower()
     if suffix not in _READERS:
         return None
     kind, read = _READERS[suffix]
     try:
-        texts = read(path)
+        texts = read(path) if source is None else source
     except Exception:
         return None
     if kind == "page":
@@ -225,7 +272,13 @@ def measure(
 
     # Each word of the Markdown can account for one word of the source only,
     # so a paragraph that appears twice must come out twice.
-    plain = _EMPHASIS.sub("", _LINK_TARGET.sub("]", markdown)).replace("\\", "")
+    plain = markdown
+    if suffix in (".docx", ".pptx"):
+        plain = _EQUATION.sub(_equation_parts, plain)
+        # A link can start inside a word, after a Hebrew prefix. (The reading of
+        # a web page separates the two, so there the brackets stay.)
+        plain = _LINK.sub(r"\1", plain)
+    plain = _EMPHASIS.sub("", _LINK_TARGET.sub("]", plain)).replace("\\", "")
     # A PDF's digits are compared by place only. The second reading takes them
     # from the PDF's text table, which the converter overrules where the font
     # shows it to be wrong (35% read as 33%).
@@ -234,6 +287,13 @@ def measure(
 
     split = _page_words if kind == "page" else words
     available = Counter(key(word) for word in split(plain))
+    # The angle sign of a formula font is the letter B in the PDF's text table:
+    # `BCAB` there is `∢CAB` in the result, which is right.
+    angles = Counter(
+        name.lower()
+        for pair in re.findall(r"[∠∢]\s?([A-Za-z]{1,3})(?![A-Za-z])|(?<![A-Za-z])([A-Za-z]{1,3})[∠∢]", plain)
+        for name in pair if name
+    ) if kind == "page" else Counter()
     units: list[Unit] = []
     unjudged: list[int] = []
     for number, text in enumerate(texts, start=1):
@@ -264,9 +324,13 @@ def measure(
             # (`ראמ"ה` read as `הראמ`).
             if kind == "page" and _HEBREW.search(word):
                 readings.append(word[1:] + word[0])
+                # And a pointed first letter to the end (`שַרטטו` read as `רטטוש`).
+                readings.append(word[-1] + word[:-1])
             found = next((r for r in map(key, readings) if available[r] > 0), None)
             if found is not None:
                 available[found] -= 1
+            elif angles[word[1:]] > 0:
+                angles[word[1:]] -= 1
             else:
                 lost.append(word)
         if kind == "page" and lost:
@@ -283,6 +347,18 @@ def measure(
                         lost.remove(second)
         units.append(Unit(number, len(source), len(lost), lost[:_SAMPLE_SIZE]))
     return Coverage(kind, units, unjudged, exact=suffix == ".docx")
+
+
+def missing_on_pages(path: str, pages: dict[int, str]) -> dict[int, int]:
+    """How many words of the source each of these readings of a page lacks. A
+    page the second reading says nothing usable about is left out."""
+    sources = _READERS[path[path.rfind("."):].lower()][1](path)
+    found = {}
+    for number, text in pages.items():
+        coverage = measure(path, text, source=[sources[number - 1]])
+        if coverage and coverage.units:
+            found[number] = coverage.missing
+    return found
 
 
 def _exact_source_lost_text(missing: int, total: int) -> bool:

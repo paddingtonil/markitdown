@@ -6,10 +6,14 @@ import re
 import html
 
 from typing import BinaryIO, Any, Optional
+from xml.etree import ElementTree
+
+from lxml import etree
 
 from ._html_converter import HtmlConverter
 from ._llm_caption import llm_caption
 from ..converter_utils._image import _parse_image_html
+from ..converter_utils.docx.math.omml import oMath2Latex
 from .._base_converter import DocumentConverter, DocumentConverterResult
 from .._stream_info import StreamInfo
 from .._exceptions import MissingDependencyException, MISSING_DEPENDENCY_MESSAGE
@@ -29,6 +33,69 @@ ACCEPTED_MIME_TYPE_PREFIXES = [
 ]
 
 ACCEPTED_FILE_EXTENSIONS = [".pptx"]
+
+
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_A14 = "{http://schemas.microsoft.com/office/drawing/2010/main}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+_SHAPE_TAGS = {_P + tag for tag in ("sp", "grpSp", "pic", "graphicFrame", "cxnSp")}
+
+
+def _equation_text(equation: Any) -> str:
+    """An equation as `$LaTeX$`, the way the Word converter writes it."""
+    try:
+        latex = oMath2Latex(ElementTree.fromstring(etree.tostring(equation))).latex
+    except Exception:
+        # The parts apart: 1 over 10 must not come out as 110.
+        latex, previous = "", None
+        for node in equation.iter(_M + "t"):
+            part = node.getparent().getparent()
+            latex += (" " if part is not previous else "") + (node.text or "")
+            previous = part
+    latex = " ".join(latex.split())
+    return f"${latex}$" if latex else ""
+
+
+def unwrap_alternate_content(root: Any) -> None:
+    """
+    Makes the shapes and equations that python-pptx does not see readable, in place.
+
+    PowerPoint stores a shape that needs a newer feature twice, inside
+    `mc:AlternateContent`: as it is (Choice) and as a picture for old readers
+    (Fallback). python-pptx skips the wrapper, so a text box with one fraction in
+    it lost its whole text. The Choice is taken for equations, whose content is
+    understood here; for anything else (ink, new chart types) the Fallback.
+
+    An equation then becomes a run of text in its paragraph.
+    """
+    # Inner wrappers last: a group can hold more of them.
+    for wrapper in list(root.iter(_MC + "AlternateContent")):
+        parent = wrapper.getparent()
+        if parent is None or parent.tag not in (_P + "spTree", _P + "grpSp"):
+            continue  # a slide transition, or the inside of an embedded object
+        choices, fallbacks = [], []
+        for option in wrapper:
+            shapes = [child for child in option if child.tag in _SHAPE_TAGS]
+            if option.tag == _MC + "Choice":
+                needed = (option.get("Requires") or "").split()
+                known = all(option.nsmap.get(p) == _A14[1:-1] for p in needed)
+                (choices if known else fallbacks).append(shapes)
+            elif option.tag == _MC + "Fallback":
+                # Better than a Choice that is not understood.
+                fallbacks.insert(0, shapes)
+        shapes = next((found for found in choices + fallbacks if found), [])
+        for shape in shapes:
+            wrapper.addprevious(shape)
+        parent.remove(wrapper)
+
+    for holder in list(root.iter(_A14 + "m")):
+        text = " ".join(filter(None, map(_equation_text, holder.iter(_M + "oMath"))))
+        run = holder.makeelement(_A + "r", {})
+        etree.SubElement(run, _A + "t").text = text
+        run.tail = holder.tail
+        holder.getparent().replace(holder, run)
 
 
 class PptxConverter(DocumentConverter):
@@ -86,6 +153,7 @@ class PptxConverter(DocumentConverter):
             slide_num += 1
 
             md_content += f"\n\n<!-- Slide number: {slide_num} -->\n"
+            unwrap_alternate_content(slide._element)
 
             title = slide.shapes.title
 

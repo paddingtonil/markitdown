@@ -53,6 +53,51 @@ check("one missing word flags a Word document", verdict == "missing" and "שבע
 verdict, _, warning = report(BODY, BODY)
 check("a complete Word document is not flagged", verdict == "verified" and warning is None, (verdict, warning))
 
+
+
+# --- Word files whose text is all there, written in another way ---
+def xml_report(paragraphs, markdown):
+    names = ('xmlns:w="%s" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" '
+             'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"' % W)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "source.docx"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("word/document.xml", f"<w:document {names}><w:body>{paragraphs}</w:body></w:document>")
+        coverage = completeness.measure(str(path), markdown)
+        return [word for unit in coverage.units for word in unit.sample]
+
+
+def run(text):
+    return f"<w:r><w:t>{text}</w:t></w:r>"
+
+
+def math(*runs):
+    return "<m:oMath>" + "".join(f"<m:r><m:t>{r}</m:t></m:r>" for r in runs) + "</m:oMath>"
+
+
+FIVE = "אחת שתיים שלוש ארבע חמש "
+SYM = '<w:r><w:sym w:font="Symbol" w:char="F044"/></w:r>'
+for name, source, result in [
+    ("a number before a LaTeX command", math("2(", "3", "+5x", ")"), r"$2\left(3+5x\right)$"),
+    ("a number and a letter in two runs", math("3", "ab"), "$3ab$"),
+    ("a number and a power", math("15") + math("xy"), "$$15xy^{2}$$"),
+    ("plain text between two equations", math("1") + run(" 32x ") + math("2"), "$$1$$ 32x $$2$$"),
+    ("a triangle sign stored as a symbol", run("כי") + SYM + run("DBM"), "כי ΔDBM"),
+    ("a multiplication sign stored as a symbol", run("32") + SYM + run("45"), "32×45"),
+    ("a link that starts inside a word", run("ב") + run("מרחב"), "ב[<u>מרחב</u>](https://example.org)"),
+    ("a picture beside a word", run("דנה"), "![תמונה](data:image/png;base64...)דנה"),
+    ("letters with a picture between them", run("XX") + "<w:r><a:blip/></w:r>" + run("YY"), "XX![](p.png)YY"),
+]:
+    lost = xml_report(f"<w:p>{run(FIVE)}{source}</w:p>", FIVE + result)
+    check(f"not reported as lost: {name}", lost == [], lost)
+for name, source, result, word in [
+    ("a number gone from an equation", math("15x+37"), r"$15x\right$", "37"),
+    ("the text of a link", run("ב") + run("מרחב"), "ב[](https://example.org)", "במרחב"),
+    ("a path is not an equation", run(r"C:\Users"), "C:", "users"),
+]:
+    lost = xml_report(f"<w:p>{run(FIVE)}{source}</w:p>", FIVE + result)
+    check(f"still reported as lost: {name}", lost == [word], lost)
+
 # A web page's second reading is noisier, so the general limits still apply.
 with tempfile.TemporaryDirectory() as folder:
     page = Path(folder) / "source.html"
@@ -96,5 +141,10 @@ check("two words that are gone still are", pdf_report([LINE + " היק פי"], L
 bodies = [LINE.replace("אחת", w) for w in ("כחול", "אדום", "ירוק", "צהוב")]
 check("a footer on three of four pages is furniture",
       pdf_report([bodies[0]] + [b + "\nhttp ymath haifa" for b in bodies[1:]], " ".join(bodies)) == 0)
+check("a pointed first letter that moved to the end is not lost",
+      pdf_report([LINE + " רטטוש סבירוה"], LINE + " שַרטטו הַסבירו") == 0)
+check("the angle sign of a formula font is not a lost letter",
+      pdf_report([LINE + " BCAB BA"], LINE + " ∢CAB A∢") == 0)
+check("an angle that is gone still is", pdf_report([LINE + " BCAB"], LINE + " ∢DEF") == 1)
 print(f"\n{len(failures)} failure(s)" if failures else "\nall passed")
 sys.exit(1 if failures else 0)

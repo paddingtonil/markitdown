@@ -29,6 +29,14 @@ kinds, counts = d.classify(warnings)
 check("kinds classified", kinds == ["symbol_for_hebrew_letter", "hebrew_orthography", "images_not_converted", "other"], kinds)
 check("counts parsed", counts == {"images": 7, "pages_with_images": 4, "bad_lines": 3}, counts)
 
+kinds, _ = d.classify([
+    "Some exercises could not be read with certainty from the picture on page 3 ...",
+    "Letters in the formulas on page 2 came out as digits or signs ...",
+    "Text inside pictures on page 4 was read with offline text recognition ...",
+    "There is text inside pictures on page 5 that could not be read ...",
+])
+check("exercise and picture kinds", kinds == ["unsure_exercises", "formula_letters", "picture_text", "unread_picture_text"], kinds)
+
 secret_file = tmp / f"{SECRET}.pdf"; secret_file.write_bytes(b"x" * 3000)
 d.record(str(secret_file), outcome="needs_review", warnings=warnings, route=["docling", "repair"])
 raw = log.read_text(encoding="utf-8")

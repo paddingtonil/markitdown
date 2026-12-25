@@ -686,6 +686,14 @@ def _lost_fractions_warning(pages: list[int]) -> str:
     )
 
 
+def _unsure_exercises_warning(pages: list[int]) -> str:
+    return (
+        "Some exercises could not be read with certainty from the picture on "
+        f"{_format_pages(pages, len(pages))}. A number or a sign may be missing or "
+        "wrong there. Check them against the original."
+    )
+
+
 def _badness(markdown: str) -> float:
     """Lower is cleaner: the orthography rate plus a penalty per flagged line."""
     rate = _hebrew_violation_rate(markdown) or 0.0
@@ -1751,6 +1759,51 @@ def _mostly_empty_table_rows(markdown: str) -> list[str]:
     return rows
 
 
+# Pages whose pictures held a text that was read and added to the result.
+_picture_text_pages: list[int] = []
+
+
+def _drop_from_image_note(markdown: str, pages: list[int]) -> str:
+    """The converter's note about pictures without the pictures of `pages`."""
+    match = _IMAGE_NOTE_PAGES_PATTERN.search(markdown)
+    start = markdown.rfind("\n\n---\n", 0, match.start()) if match else -1
+    if match is None or start < 0:
+        return markdown
+    counts = {int(p): int(n) for p, n in re.findall(r"p\.(\d+): (\d+)", match.group(1))}
+    left = {p: n for p, n in counts.items() if p not in pages}
+    if not left:
+        return markdown[:start].rstrip()
+    note = markdown[start:match.end()].replace(
+        match.group(1), ", ".join(f"p.{p}: {n}" for p, n in left.items())
+    )
+    note = re.sub(
+        r"contains \d[\d,]* images? across \d[\d,]* pages?",
+        f"contains {sum(left.values())} image{'s' * (sum(left.values()) != 1)} "
+        f"across {len(left)} page{'s' * (len(left) != 1)}",
+        note,
+    )
+    return markdown[:start] + note + markdown[match.end():]
+
+
+def _image_note_warning(markdown: str) -> str | None:
+    """The warning that belongs to the converter's note about pictures, if there is one."""
+    image_match = _IMAGE_NOTE_PATTERN.search(markdown)
+    if not image_match:
+        return None
+    image_count, page_count = image_match.group(1), image_match.group(2)
+    pages_match = _IMAGE_NOTE_PAGES_PATTERN.search(markdown)
+    image_pages = (
+        [int(n) for n in _PAGE_NUMBER_PATTERN.findall(pages_match.group(1))] if pages_match else []
+    )
+    where = f" ({_format_pages(image_pages)})" if image_pages else ""
+    return (
+        f"{image_count} image(s) across {page_count} page(s){where} are "
+        "visual content (diagrams, illustrations, numerals drawn as "
+        "graphics, or a picture of text) that couldn't be converted to "
+        "text -- see the note at the end of the Markdown for details."
+    )
+
+
 def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool]:
     """
     Lightweight, low-false-positive checks on the converted Markdown.
@@ -1793,19 +1846,7 @@ def _validate(markdown: str, ocr_derived: bool = False) -> tuple[list[str], bool
     image_match = _IMAGE_NOTE_PATTERN.search(markdown)
     if image_match:
         image_count, page_count = image_match.group(1), image_match.group(2)
-        pages_match = _IMAGE_NOTE_PAGES_PATTERN.search(markdown)
-        image_pages = (
-            [int(n) for n in _PAGE_NUMBER_PATTERN.findall(pages_match.group(1))]
-            if pages_match
-            else []
-        )
-        where = f" ({_format_pages(image_pages)})" if image_pages else ""
-        warnings.append(
-            f"{image_count} image(s) across {page_count} page(s){where} are "
-            "visual content (diagrams, illustrations, numerals drawn as "
-            "graphics, or a picture of text) that couldn't be converted to "
-            "text -- see the note at the end of the Markdown for details."
-        )
+        warnings.append(_image_note_warning(markdown))
         # Nothing but pictures: a scan whose pages hold no text layer at all
         # (and docling, if it ran, found none either). The page images are the
         # only source, so ask for them to be read (see main()). A text PDF with
@@ -2083,6 +2124,9 @@ def _locate_model_cache_dir() -> str | None:
 
 _DOCLING_WORKER_FLAG = "--docling-worker"
 _INDRA_WORKER_FLAG = "--indra-worker"
+# Fewer words than this on a slide that is a picture are a label, or noise.
+_MIN_SLIDE_WORDS = 3
+_PICTURES_ONLY = "--pictures-only"
 
 
 def _convert_via_docling_subprocess(path: str) -> str:
@@ -2307,7 +2351,9 @@ def _locate_indra_model_dir() -> str | None:
     return None
 
 
-def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
+def _indra_worker(
+    path: str, page_numbers: list[int] | None = None, pictures_only: bool = False
+) -> int:
     """Child-process side of `_read_with_indra`: OCRs every page of `path`
     and prints {"pages": [markdown, ...], "doubtful": [page number, ...],
     "layers": [hidden text, ...], "sums": [page number, ...]} (see
@@ -2324,7 +2370,7 @@ def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
             path=model_dir, mode="ocr", threads=max(1, (os.cpu_count() or 2) - 1)
         )
         pages, doubtful, layers = ocr_pages.read_pdf(
-            converter, path, page_numbers=page_numbers
+            converter, path, page_numbers=page_numbers, pictures_only=pictures_only
         )
     except Exception:
         return 1
@@ -2336,6 +2382,7 @@ def _indra_worker(path: str, page_numbers: list[int] | None = None) -> int:
             "layers": layers,
             "sums": sorted(ocr_pages.sum_pages),
             "lost_fractions": sorted(ocr_pages.lost_fractions),
+            "unsure_exercises": sorted(ocr_pages.unsure_exercises),
         },
         sys.stdout,
         ensure_ascii=False,
@@ -2509,6 +2556,8 @@ _DOUBTFUL_PAGE_SHARE = 0.05
 _doubtful_pages: dict[int, str] = {}
 # Pages whose image shows more stacked fractions than their text has.
 _fraction_pages: set[int] = set()
+# Pages with an exercise that was not read the same way twice from the image.
+_exercise_pages: set[int] = set()
 # The scan's own hidden text, page by page; [] when there is none to be trusted.
 _hidden_text: list[str] = []
 # 1-based pages of the last PDF read by Indra with an exercise in columns.
@@ -2668,6 +2717,56 @@ def _read_indra_pages(path: str, page_numbers: list[int]) -> tuple[list[tuple[in
     )
 
 
+def _put_after_page(text: str, number: int, addition: str) -> str:
+    """`text` with `addition` at the end of that page, or as near as can be told."""
+    earlier = [chunk.strip() for n, chunk in _current_pages() if n <= number and chunk.strip()]
+    for chunk in reversed(earlier):
+        at = text.find(chunk)
+        if at >= 0:
+            at += len(chunk)
+            return text[:at] + "\n\n" + addition + text[at:]
+    if not earlier:
+        return addition + "\n\n" + text
+    note = text.rfind("\n\n---\n\n*This document contains")
+    if note < 0:
+        return text.rstrip() + "\n\n" + addition
+    return text[:note].rstrip() + "\n\n" + addition + text[note:]
+
+
+def _read_text_in_pictures(path: str, text: str, pages: list[int]) -> tuple[str, list[int], dict]:
+    """
+    `text` with what is written in the pictures of `pages` added after the text of
+    each, the pages it was found on, and the worker's own doubts about them. A
+    page whose pictures gave no reliable text is not among them. `no_text` in the
+    doubts names those on which there was next to nothing to read: the leaves or
+    the solar panels of a photograph stand in rows, too.
+    """
+    progress.start("ocr", len(pages))
+    try:
+        reading = _run_worker_subprocess(
+            _INDRA_WORKER_FLAG, path, ",".join(map(str, pages)), _PICTURES_ONLY
+        )
+    except Exception:
+        return text, [], {}
+    doubtful = set(reading.get("doubtful", []))
+    read = []
+    no_text = reading["no_text"] = []
+    # From the last page back: the place of a page is found by the pages before it.
+    for number, chunk in reversed(_prepared_indra_pages(reading, repair_display=False)):
+        if sum(ch.isalnum() for ch in chunk) < _PICTURE_TEXT_LETTERS:
+            no_text.append(number)
+            continue
+        if number in doubtful:
+            continue
+        text = _put_after_page(text, number, _normalize_stretched_spaces(chunk))
+        read.append(number)
+    return text, sorted(read), reading
+
+
+# Fewer letters and digits than this are labels, not a text.
+_PICTURE_TEXT_LETTERS = 20
+
+
 def _read_with_indra(path: str) -> str | None:
     """
     Reads every page of the PDF from its image with Indra OCR. None when the
@@ -2691,6 +2790,8 @@ def _read_with_indra(path: str) -> str | None:
     _scanned_sum_pages[:] = reading.get("sums") or []
     _fraction_pages.clear()
     _fraction_pages.update(reading.get("lost_fractions", []))
+    _exercise_pages.clear()
+    _exercise_pages.update(reading.get("unsure_exercises", []))
     _doubtful_pages.clear()
     _doubtful_pages.update(
         (number, dict(numbered).get(number, ""))
@@ -2951,6 +3052,71 @@ def _normalize_csv(path: str) -> bytes | None:
     return out.getvalue().encode("utf-8")
 
 
+def _read_slide_pictures(path: str, text: str) -> tuple[str, list[str], bool]:
+    """
+    For a presentation: `text` with what the OCR read on the slides that are
+    pictures (slide_pictures.py), the warnings about them, and whether the file
+    needs review: most of it was read from pictures, or could not be read. Slides
+    are often decorated, and lettering in a drawing comes out as nonsense words
+    that no check here can tell from text.
+    """
+    import importlib.util
+    import tempfile
+
+    import slide_pictures
+
+    with tempfile.TemporaryDirectory() as folder:
+        drawn = os.path.join(folder, "slides.pdf")
+        try:
+            bare = slide_pictures.draw(path, drawn)
+        except Exception:
+            return text, [], False
+        slides = list(bare)
+        if not slides:
+            return text, [], False
+        read: dict[int, str] = {}
+        doubtful: set[int] = set()
+        reading: dict = {}
+        if importlib.util.find_spec("indra_ocr") is not None and _locate_indra_model_dir():
+            try:
+                progress.start("ocr", len(slides))
+                reading = _run_worker_subprocess(_INDRA_WORKER_FLAG, drawn)
+                for page, chunk in _prepared_indra_pages(reading, repair_display=False):
+                    if len(re.findall(r"[^\W\d_]{2,}", chunk)) >= _MIN_SLIDE_WORDS:
+                        read[slides[page - 1]] = chunk
+                doubtful = {slides[page - 1] for page in reading.get("doubtful", [])}
+            except Exception:
+                read, doubtful, reading = {}, set(), {}
+            progress.finish()
+
+    def named(numbers) -> str:
+        return _format_pages(sorted(numbers)).replace("page", "slide")
+
+    warnings = []
+    unread = {n for n in slides if n not in read and bare[n]} | (doubtful & set(read))
+    if set(read) - unread:
+        warnings.append(
+            f"The text on {named(set(read) - unread)} stands in pictures, so it was read from "
+            "them with offline text recognition. Compare it with the original."
+        )
+    if unread:
+        warnings.append(
+            f"No reliable text could be read from the pictures on {named(unread)}. "
+            "If something is written there, it is missing or wrong in the result."
+        )
+    # The OCR's own doubts, on the slides whose text was kept.
+    for kind, warn in (
+        ("unsure_exercises", _unsure_exercises_warning),
+        ("lost_fractions", _lost_fractions_warning),
+    ):
+        unsure = sorted({slides[page - 1] for page in reading.get(kind, [])} & set(read) - unread)
+        if unsure:
+            warnings.append(warn(unsure).replace(_format_pages(unsure, len(unsure)), named(unsure)))
+    total = len(re.findall(r"<!-- Slide number: \d+ -->", text))
+    from_pictures = {n for n in slides if bare[n]} | set(read)
+    return slide_pictures.insert(text, read), warnings, 2 * len(from_pictures) > total
+
+
 def _run_markitdown(path: str) -> str | None:
     """
     Converts `path` with the vendored `markitdown` package -- the original,
@@ -3176,23 +3342,29 @@ _SCAN_SAMPLE_PAGES = 6
 _SCAN_MIN_LETTERS = 100
 
 
-def _is_hebrew_scan(path: str) -> bool:
+def _is_hebrew_scan(path: str, without_text: bool = False) -> bool:
     """
-    Whether the pages are pictures of Hebrew text, whatever text lies under them.
+    Whether the pages are pictures of Hebrew text, or hold them, whatever text
+    lies under them.
 
     Asked only of a PDF whose own text holds next to no Hebrew. That text need
     not come from the document: macOS writes its own OCR under the pages of a
     PDF it saves, and it cannot read Hebrew. A 96-page Hebrew workbook carried
     `CCLL L, ULK SXILL` and Thai letters, and was taken for a foreign book. The
     page images are the only independent witness, so a few of them are read.
+
+    In a file `without_text` one page with a text in its pictures is enough to
+    ask: the others may hold a drawing and a line or two.
     """
     try:
         count = _page_count(path)
         sample = [i + 1 for i in _evenly_spaced_indices(count, _SCAN_SAMPLE_PAGES)]
-        covered = sorted(_covered_pages(path, sample))
+        import picture_text
+
+        covered = sorted(_covered_pages(path, sample) | set(picture_text.written_pages(path, sample)))
     except Exception:
         return False  # unreadable: the conversion itself will say so
-    if not covered or 2 * len(covered) < len(sample):
+    if not covered or (2 * len(covered) < len(sample) and not without_text):
         return False
     pages, _doubtful = _read_indra_pages(path, covered)
     letters = [ch for _number, chunk in pages for ch in chunk if ch.isalpha()]
@@ -3219,7 +3391,12 @@ def _sum_pages(kind: str) -> list[int]:
     return sorted(set(getattr(_pdf_converter, f"last_{kind}_sum_pages", [])))
 
 
-def _check_silent_damage(path: str, route: list[str]) -> list[str]:
+# An angle is named by letters: `∠/9:` is `∠ABC` in a formula font whose own
+# table gives a sign for each letter it has no code for.
+_ANGLE_WITHOUT_LETTERS = re.compile(r"[∠∢]\s?(?![\d.,]+\s*°)[\d/:;,.−-]{2,}(?![\w°])")
+
+
+def _check_silent_damage(path: str, route: list[str], unread_pictures: list[int]) -> list[str]:
     """Warnings for damage that leaves the words, or the little text there is, in place."""
     pages = _current_pages()
     if not pages:
@@ -3230,6 +3407,12 @@ def _check_silent_damage(path: str, route: list[str]) -> list[str]:
         found.append(
             f"Vowel points stand on the wrong letter, or cut a word, on {_format_pages(torn)}. "
             "Compare with the original."
+        )
+    lettered = [n for n, chunk in pages if len(_ANGLE_WITHOUT_LETTERS.findall(chunk)) > 1]
+    if lettered:
+        found.append(
+            f"Letters in the formulas on {_format_pages(lettered)} came out as digits or signs, "
+            "because of a faulty font in the file. Compare with the original."
         )
     if "indra" in route:
         if _scanned_sum_pages:
@@ -3254,6 +3437,7 @@ def _check_silent_damage(path: str, route: list[str]) -> list[str]:
             unread = _picture_pages_with_little_text(_covered_pages(path), pages)
         except Exception:
             unread = []  # An extra check: a finished conversion must not fail over it.
+        unread = sorted(set(unread) - set(_picture_text_pages) - set(unread_pictures))
         if unread:
             one = len(unread) == 1
             found.append(
@@ -3283,16 +3467,39 @@ def _missing_source_pages(path: str, text: str) -> set[int]:
         return set()
 
 
+def _pages_ocr_completes(
+    path: str, incomplete: set[int], text_pages: dict[int, str], ocr_pages: dict[int, str]
+) -> set[int]:
+    """
+    The incomplete pages that the page image gives more words of. The others keep
+    the file's own text, and the final report still says what is missing: on a page
+    of algebra the "lost" words were `x1` and `y2`, written as x₁ and y₂, and the
+    reading that replaced it had no exercise right.
+    """
+    try:
+        import completeness
+
+        both = incomplete & set(text_pages) & set(ocr_pages)
+        native = completeness.missing_on_pages(path, {n: text_pages[n] for n in both})
+        image = completeness.missing_on_pages(path, {n: ocr_pages[n] for n in both})
+    except Exception:
+        return incomplete
+    return {
+        n for n in incomplete
+        if n not in native or n not in image or image[n] < native[n]
+    }
+
+
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == _DOCLING_WORKER_FLAG:
         return _docling_worker(sys.argv[2])
-    if len(sys.argv) in (3, 4) and sys.argv[1] == _INDRA_WORKER_FLAG:
+    if len(sys.argv) in (3, 4, 5) and sys.argv[1] == _INDRA_WORKER_FLAG:
         pages = (
             [int(value) for value in sys.argv[3].split(",") if value.isdecimal()]
-            if len(sys.argv) == 4
+            if len(sys.argv) > 3
             else None
         )
-        return _indra_worker(sys.argv[2], pages)
+        return _indra_worker(sys.argv[2], pages, sys.argv[4:] == [_PICTURES_ONLY])
 
     if len(sys.argv) in (4, 5) and sys.argv[1] == "--export-images":
         import image_export
@@ -3341,6 +3548,8 @@ def main() -> int:
     # (up to `_HEBREW_SAMPLE_MAX` pages) found next to no letters.
     ocr_derived = False
     undone_grids: set[int] = set()
+    # The pages whose text is the reading of their image, pictures included.
+    image_pages: set[int] = set()
 
     use_docling = False
     docling_failed = False
@@ -3356,7 +3565,7 @@ def main() -> int:
                 progress.begin(_page_count(path), layout=use_docling)
             except Exception:
                 pass  # unreadable: the conversion below says so
-        if use_docling and _is_hebrew_scan(path):
+        if use_docling and _is_hebrew_scan(path, alpha_count < _HEBREW_MIN_ALPHA_CHARS):
             progress.drop("layout")
             scan_text = _read_with_indra(path)
         progress.finish()
@@ -3417,7 +3626,15 @@ def main() -> int:
         _TEXT_LAYER_PAGES[:] = recovered_pages
         undone_grids.update(recovered)
 
+    slide_warnings, mostly_pictures = [], False
+    if path.lower().endswith(".pptx"):
+        text, slide_warnings, mostly_pictures = _read_slide_pictures(path, text)
+        if slide_warnings:
+            route.append("slide-pictures")
+
     warnings, needs_confirmation = _validate(text, ocr_derived=ocr_derived)
+    warnings += slide_warnings
+    needs_confirmation = needs_confirmation or mostly_pictures
     if xml_warnings:
         # Backwards text that was turned around: its line order is a guess.
         warnings = xml_warnings + warnings
@@ -3548,7 +3765,12 @@ def main() -> int:
                 list(_TEXT_LAYER_PAGES),
                 _current_pages(),
                 check_order=learned_fonts or structural_recovery,
-                force_ocr_pages=completeness_ocr_pages,
+                force_ocr_pages=_pages_ocr_completes(
+                    path,
+                    completeness_ocr_pages,
+                    dict(_TEXT_LAYER_PAGES),
+                    dict(_current_pages()),
+                ),
                 quality_model=quality_model if sampled_damage else None,
                 doubtful_pages=set(_doubtful_pages),
                 allow_quality_replacement=sampled_damage,
@@ -3600,6 +3822,7 @@ def main() -> int:
                     if merged is None or chunk.strip() in merged
                 ]
                 lost_fractions = sorted(_fraction_pages & {n for n, _chunk in from_images})
+                unsure_exercises = sorted(_exercise_pages & {n for n, _chunk in from_images})
                 ocr_text, _pages, recovered = _recover_sparse_layout_pages(
                     ocr_text, from_images
                 )
@@ -3607,12 +3830,17 @@ def main() -> int:
                     undone_grids.update(recovered)
                     ocr_warnings, ocr_needs = _validate(ocr_text)
                 text, warnings, needs_confirmation = ocr_text, ocr_warnings, ocr_needs
+                image_pages = {n for n, _chunk in from_images}
                 route.append("indra")
                 if lost_fractions:
                     # One page is worth a note; a maths book full of them is not right.
                     if len(lost_fractions) > _DOUBTFUL_PAGE_SHARE * len(_current_pages()):
                         needs_confirmation = True
                     ocr_warnings.append(_lost_fractions_warning(lost_fractions))
+                if unsure_exercises:
+                    if len(unsure_exercises) > _DOUBTFUL_PAGE_SHARE * len(_current_pages()):
+                        needs_confirmation = True
+                    ocr_warnings.append(_unsure_exercises_warning(unsure_exercises))
                 # Not in _validate: only the OCR knows how sure it was.
                 unsure = [n for n, chunk in _doubtful_pages.items() if chunk in text]
                 if unsure:
@@ -3668,6 +3896,52 @@ def main() -> int:
             # An extra: a finished conversion must not fail over it.
             warnings.append("Links and code blocks could not be restored from this PDF.")
 
+    # Text inside pictures, on the pages whose images were not read above.
+    _picture_text_pages.clear()
+    unread_pictures: list[int] = []
+    if path.lower().endswith(".pdf"):
+        try:
+            import picture_text
+
+            written = [n for n in picture_text.written_pages(path) if n not in image_pages]
+        except Exception:
+            written = []
+        # Docling reads pictures too. Where it did, there is text on the page.
+        if "docling" in route and sum(map(str.isalpha, text)) >= _LITTLE_TEXT_LETTERS * len(written):
+            written = []
+        if written:
+            text, read, reading = _read_text_in_pictures(path, text, written)
+            unread_pictures = sorted(set(written) - set(read) - set(reading.get("no_text", [])))
+            if read:
+                route.append("picture-text")
+                _picture_text_pages.extend(read)
+                note = _image_note_warning(text)
+                text = _drop_from_image_note(text, read)
+                if note in warnings:
+                    left = _image_note_warning(text)
+                    at = warnings.index(note)
+                    warnings[at:at + 1] = [left] if left else []
+                warnings.insert(
+                    0,
+                    f"Text inside pictures on {_format_pages(read)} was read with offline text "
+                    "recognition and stands apart from the page's own text. Recognition can confuse "
+                    "similar letters, so compare it with the original.",
+                )
+                unsure_exercises = sorted(set(reading.get("unsure_exercises", [])) & set(read))
+                if unsure_exercises:
+                    warnings.append(_unsure_exercises_warning(unsure_exercises))
+                lost_fractions = sorted(set(reading.get("lost_fractions", [])) & set(read))
+                if lost_fractions:
+                    warnings.append(_lost_fractions_warning(lost_fractions))
+            if unread_pictures:
+                needs_confirmation = True
+                warnings.insert(
+                    0,
+                    f"There is text inside pictures on {_format_pages(unread_pictures)} that could "
+                    "not be read. It is not in the result. Compare with the original.",
+                )
+        progress.finish()
+
     if undone_grids:
         if "grids-undone" not in route:
             route.append("grids-undone")
@@ -3697,7 +3971,7 @@ def main() -> int:
             # An extra check: a finished conversion must not fail over it.
             warnings.append("The helper files could not be compared with the result.")
     if path.lower().endswith(".pdf"):
-        warnings[:0] = _check_silent_damage(path, route)
+        warnings[:0] = _check_silent_damage(path, route, unread_pictures)
         order_warning, unreadable = _check_reading_order(path, route)
         if order_warning:
             warnings.insert(0, order_warning)

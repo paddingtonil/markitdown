@@ -30,6 +30,13 @@ for tag in ["strong", "b", "em", "i", "u", "s", "del", "sup", "sub"]:
     check(f"space inside <{tag}> is kept", got == "להיכנס לאתר", repr(got))
 got = markdown('<p>להיכנס<a href="https://example.org"> </a>לאתר</p>')
 check("space inside a link is kept", got == "להיכנס לאתר", repr(got))
+# So must a line break at the edge of the formatted text.
+for tag in ["strong", "em", "s", "sup", "u"]:
+    for html in (f"<{tag}>כיתה ז<br/></{tag}>הנושאים", f"כיתה ז<{tag}><br/>הנושאים</{tag}>"):
+        got = markdown(f"<p>{html}</p>")
+        check(f"line break inside <{tag}> is kept", got.count("\n") == 1, repr(got))
+got = markdown('<p><a href="https://example.org">כיתה ז<br/></a>הנושאים</p>')
+check("line break inside a link is kept", got.count("\n") == 1 and "](https://example.org)" in got, repr(got))
 check("empty formatting adds nothing", markdown("<p>אב<strong></strong>גד</p>") == "אבגד")
 check("bold words still marked", markdown("<p>א <strong>במבט </strong>ב</p>") == "א **במבט** ב")
 

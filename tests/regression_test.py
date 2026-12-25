@@ -382,6 +382,8 @@ CHECKS: list[Check] = [
             # Pointed words whole, marks on their letters: `ַבּ רְזֶל` before.
             "בַּרְזֶל: 700 ק\"ג",
             # Numbered questions that had been taken for a table of fragments.
+            # Page 15 has no text of its own: its letters are part of a photograph.
+            "אתם יורדים מהרכס אל דיונות החול",
             "1. מַה הייתה מטרת ניסוי החִלחול?\n2. מַה היו הגורמים הקבועים בניסוי?",
         ],
         # One typeface family exported by a second tool spells its glyph
@@ -481,12 +483,14 @@ CHECKS: list[Check] = [
         # the word-position fallback then split it into ten sparse columns
         # with reversed headers and `)תועש 7(` for `(7 שעות)`.
         fixture="curriculum_annex_highlighted_tables.pdf",
-        must_contain=["פתרון משוואות ללא מספרים מכוונים", "התחום האלגברי – כיתה ז"],
+        # Page 27 is a letter that is all one picture. Until 2026-12-24 it was
+        # only counted as an image; now it is read.
+        must_contain=["פתרון משוואות ללא מספרים מכוונים", "התחום האלגברי – כיתה ז", "1-599-501-100"],
         # The last page of the algebra table holds only the tail of a row
         # that a page break cut -- one row, three columns. It was rejected as
         # a stray rect, so its cells came out as loose lines under the table.
         must_not_match=[r"\)תועש", r"(?m)^בשני נעלמים ופתרון שאלות"],
-        must_warn=["(page 27)"],
+        must_warn=["Text inside pictures on page 27"],
         must_not_warn=["brackets back to front"],
         expect_needs_confirmation=False,
     ),

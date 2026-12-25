@@ -99,7 +99,7 @@ def measure(book: Path) -> dict:
         "order": order,
         "unread": markdown.count(convert_driver._UNREADABLE_HEADING),
         "sparse": len(convert_driver._mostly_empty_table_rows(markdown)),
-        "images": any("offline text recognition" in w for w in result["warnings"]),
+        "images": any("offline text recognition" in w and not w.startswith("Text inside pictures") for w in result["warnings"]),
         "review": result["needs_confirmation"],
         "seconds": round(time.time() - start),
     }

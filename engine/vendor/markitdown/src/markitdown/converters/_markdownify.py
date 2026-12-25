@@ -29,12 +29,17 @@ def _in_table_cell(kwargs: dict) -> bool:
 def _keeping_blank(convert):
     """Wrap an inline converter so that formatted whitespace stays whitespace.
     markdownify drops an element with nothing but spaces in it, and Word often
-    gives the space between two words a formatting of its own."""
+    gives the space between two words a formatting of its own. A line break at the
+    edge of the formatted text was dropped too, and joined the words around it."""
 
     def implementation(self, el, text, *args, **kwargs):
         if not text.strip():
             return text
-        return convert(self, el, text, *args, **kwargs)
+        inner = text.strip()
+        start, _, end = text.partition(inner)
+        start, end = (edge if "\n" in edge else "" for edge in (start, end))
+        text = text[len(start) : len(text) - len(end)]
+        return start + convert(self, el, text, *args, **kwargs) + end
 
     return implementation
 
@@ -190,6 +195,9 @@ class _CustomMarkdownify(markdownify.MarkdownConverter):
         if not text:
             return ""
         return f"{prefix}<u>{text}</u>{suffix}"
+
+    convert_a = _keeping_blank(convert_a)
+    convert_u = _keeping_blank(convert_u)
 
     def convert_p(self, el: Any, text: str, *args, **kwargs) -> str:
         """Inside a table cell, end the paragraph with a newline that

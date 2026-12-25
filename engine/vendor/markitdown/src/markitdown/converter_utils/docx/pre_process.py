@@ -1,5 +1,6 @@
 import struct
 import zipfile
+from copy import deepcopy
 from io import BytesIO
 from typing import BinaryIO
 from xml.etree import ElementTree as ET
@@ -247,6 +248,105 @@ def _pre_process_styles(content: bytes) -> bytes:
     return etree.tostring(root.getroottree(), encoding="utf-8", xml_declaration=True)
 
 
+def _pre_process_text_boxes(content: bytes) -> bytes:
+    """
+    Gives a text box a readable copy when its fallback has none.
+
+    Word stores a drawing twice in ``mc:AlternateContent``: as it is, and as a
+    fallback for old readers, which is the only one Mammoth reads. For a group
+    of shapes the fallback may be just a picture, and the text of the boxes in
+    it is lost. The boxes are copied into the fallback, after the picture. A
+    fallback with text of its own is left alone, so nothing comes out twice.
+    """
+    if b"AlternateContent" not in content or b"txbxContent" not in content:
+        return content
+
+    from lxml import etree
+
+    mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    root = etree.fromstring(content, parser=parser)
+
+    def has_text(element) -> bool:
+        return any((t.text or "").strip() for t in element.iter("{*}t"))
+
+    changed = False
+    # Last first: a box inside a box is complete before the outer one is copied.
+    for wrapper in reversed(list(root.iter(mc + "AlternateContent"))):
+        choice, fallback = wrapper.find(mc + "Choice"), wrapper.find(mc + "Fallback")
+        if choice is None or (fallback is not None and has_text(fallback)):
+            continue
+        boxes = [
+            box
+            for box in choice.iter("{*}txbxContent")
+            if has_text(box)
+            and next(box.iterancestors("{*}txbxContent", mc + "Choice")) is choice
+        ]
+        if not boxes:
+            continue
+        if fallback is None:
+            fallback = etree.SubElement(wrapper, mc + "Fallback")
+        for box in boxes:
+            # w:pict: Mammoth puts its paragraphs after the one it stands in
+            holder = etree.SubElement(fallback, etree.QName(box).text.replace("txbxContent", "pict"))
+            holder.append(deepcopy(box))
+        changed = True
+    if not changed:
+        return content
+    return etree.tostring(root.getroottree(), encoding="utf-8", xml_declaration=True)
+
+
+def _pre_process_math_symbols(content: bytes) -> bytes:
+    """
+    Writes the symbols of an equation (``w:sym``) as text. The equation reader
+    takes text only, so a division sign stored as a symbol disappeared and
+    8703÷1.77 became 87031.77. Same table as Mammoth uses outside equations.
+    """
+    if b"oMath" not in content or b":sym" not in content:
+        return content
+
+    from mammoth.docx.dingbats import dingbats
+    from lxml import etree
+
+    math = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    root = etree.fromstring(content, parser=parser)
+    changed = False
+    for run in root.iter(math + "r"):
+        if run.find("{*}sym") is None:
+            continue
+        text, pieces = "", []
+        for node in run:
+            name = etree.QName(node).localname if isinstance(node.tag, str) else ""
+            if name == "t":
+                text += node.text or ""
+                pieces.append(node)
+            elif name == "sym":
+                values = {etree.QName(key).localname: value for key, value in node.attrib.items()}
+                code = int(values.get("char", "0"), 16)
+                if 0xF000 <= code <= 0xF0FF:
+                    code -= 0xF000
+                sign = dingbats.get((values.get("font"), code))
+                text += chr(sign) if sign else ""
+                pieces.append(node)
+        for node in pieces:
+            run.remove(node)
+        etree.SubElement(run, math + "t").text = text  # the reader takes one text a run
+        changed = True
+    if not changed:
+        return content
+    return etree.tostring(root.getroottree(), encoding="utf-8", xml_declaration=True)
+
+
+# Text boxes first: the equations in the copies are converted with the rest.
+_BODY_STEPS = (
+    _pre_process_text_boxes,
+    _pre_process_strike,
+    _pre_process_math_symbols,
+    _pre_process_math,
+)
+
+
 def pre_process_docx(input_docx: BinaryIO) -> BinaryIO:
     """
     Pre-processes a DOCX file with provided steps.
@@ -267,9 +367,9 @@ def pre_process_docx(input_docx: BinaryIO) -> BinaryIO:
     output_docx = BytesIO()
     # The pre-processing steps to apply to each file in the .docx
     pre_process_enable_files = {
-        "word/document.xml": (_pre_process_strike, _pre_process_math),
-        "word/footnotes.xml": (_pre_process_strike, _pre_process_math),
-        "word/endnotes.xml": (_pre_process_strike, _pre_process_math),
+        "word/document.xml": _BODY_STEPS,
+        "word/footnotes.xml": _BODY_STEPS,
+        "word/endnotes.xml": _BODY_STEPS,
         "word/styles.xml": (_pre_process_styles,),
     }
     with zipfile.ZipFile(input_docx, mode="r") as zip_input:

@@ -134,7 +134,9 @@ paper, grid = sheet(" 23", "×47")
 for r in range(5):
     for i in range(5):
         grid += square(76 + 24 * i, 100 + 25 * r)
-check("squared paper keeps its own table", tables(paper, grid + [black(124, 172, 150)])[0], False)
+# Its grid did not survive as a table, and the exercise was lost with it.
+found, lines = tables(paper, grid + [black(124, 172, 150)])
+check("a sum on squared paper, whose empty squares are paper", (found, [lines[0]] + lines[2:]), (True, ["||2|3|", "|×|4|7|"]))
 
 left[0] = 0
 steps = rows(" 13 ", " 12 ", "  18", "  18", "   0")

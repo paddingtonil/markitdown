@@ -1,4 +1,5 @@
 import sys
+import bisect
 import io
 import os
 import math
@@ -440,6 +441,8 @@ def _is_rtl_line(line: str, rtl_context: bool) -> bool:
     if not rtl_context:
         return False
     hebrew = sum(len(m.group(0)) for m in _HEBREW_WORD_PATTERN.finditer(line))
+    # The unknowns of an equation are not words of another language.
+    line = _EXERCISE_RUN_RE.sub(lambda m: "" if _EXERCISE_SIGN_RE.search(m.group(0)) else m.group(0), line)
     alpha = sum(1 for ch in line if ch.isalpha())
     return bool(alpha) and hebrew / alpha >= 0.25
 
@@ -454,6 +457,30 @@ _FRACTION_RUN_RE = re.compile(
     r"[\d(=][\d.\s()+=<>×÷:·\u2044−–-]*\u2044[\d.\s()+=<>×÷:·\u2044−–-]*[\d)=]"
 )
 
+# A raised character as it is written on the line. The digits are digits to the
+# bidi algorithm too, so a power stays with its number in a Hebrew line.
+_RAISED = dict(zip("0123456789+-\u2212\u2013()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁻⁽⁾ⁿ"))
+_RAISED_SIGNS = "".join(dict.fromkeys(_RAISED.values()))
+
+# Any other exercise or equation: numbers, unknowns of a letter or two, blanks,
+# signs and brackets, as in `6 - 2(3 + x) - x = 12`. It counts only with a sign
+# that a sentence does not use (`_EXERCISE_SIGN_RE`): `3 - 5` and `12:30` may be
+# a range and an hour.
+_EXERCISE_ITEM = (
+    r"(?:\d+(?:[.,:]\d+)*|(?<![A-Za-z])[A-Za-zΑ-ω]{1,3}(?![A-Za-z])|[☐◯■]|_+|⁄|\.{3}|(?:\. ){2}\.|…)"
+    r"(?:[" + _RAISED_SIGNS + r"]+|\^\([^()\s]*\)|\^[\w☐])*°?"
+)
+_EXERCISE_JOIN = r"[\s()+=<>≤≥≠≈×÷:∶·∙⋅→⇒∠∢√−–" + _RAISED_SIGNS + r"-]*"
+_EXERCISE_RUN_RE = re.compile(
+    r"(?<![A-Za-z\d])(?:[−–-](?=[\dA-Za-z(]))?(?:[∠∢√]|\(\s*[−–-]?\s*)*" + _EXERCISE_ITEM
+    + r"(?:" + _EXERCISE_JOIN + _EXERCISE_ITEM + r")*(?:\s*\)[" + _RAISED_SIGNS + r"]*(?:\^[\w☐])?)*(?:\s*=)?(?![A-Za-z\d])"
+)
+_EXERCISE_SIGN_RE = re.compile(r"[\^+=<>≤≥≠×÷·∙⋅∶−" + _RAISED_SIGNS + "]")
+# A line that is an equation from end to end, with both its sides.
+_WHOLE_EQUATION_RE = re.compile(r"(?=.*\w.*=.*[\w\u2610])[^\u05d0-\u05ea|]*[^\u05d0-\u05ea|=+×·÷−–-]")
+# `8 = AB` left of a unit in Hebrew was typed from right to left: `AB = 8 cm`.
+_TYPED_RTL_RE = re.compile(r"[\d.,]+\s*=\s*[A-Za-z]{1,2}")
+
 
 # Stand-ins for such exercises: letters of dead right-to-left scripts, so that
 # the exercises themselves follow each other from right to left, comma included.
@@ -462,9 +489,21 @@ _RUN_STAND_INS = [
 ]
 
 
+def _exercises_apart(run: str) -> list[str]:
+    """The exercises of a run, which wide spaces outside brackets keep apart."""
+    pieces, start = [], 0
+    for space in re.finditer(r"(?<=[\w)\u2610=" + _RAISED_SIGNS + r"])\s{2,}(?=[\w(\u2610])", run):
+        if run.count("(", 0, space.start()) == run.count(")", 0, space.start()):
+            pieces.append(run[start : space.start()])
+            start = space.end()
+    pieces.append(run[start:])
+    # A blank or a result set a little apart belongs to the exercise before it.
+    return pieces if all(_EXERCISE_SIGN_RE.search(p[1:]) and p[-1] != "=" for p in pieces) else [run]
+
+
 def _shield_fraction_runs(line: str) -> tuple[str, dict[str, str]]:
     """
-    Puts one right-to-left character in place of each exercise with fractions.
+    Puts one right-to-left character in place of each exercise.
     The bidi algorithm turns the terms of `1/3 + 1/3 = 1` round inside a Hebrew
     line, and makes `7 1/2` into `1/2 7`; an exercise reads left to right.
     """
@@ -495,6 +534,36 @@ def _shield_fraction_runs(line: str) -> tuple[str, dict[str, str]]:
             start = cut + 1
         return "".join(parts)
 
+    def shield_plain(match: "re.Match[str]") -> str:
+        run = match.group(0)
+        inner = run.strip()
+        # A bracket of the sentence: open before it, or closed after it.
+        while inner.startswith("(") and inner.count("(") > inner.count(")"):
+            inner = inner[1:].lstrip()
+        while inner.endswith(")") and inner.count(")") > inner.count("("):
+            inner = inner[:-1].rstrip()
+        depth = 0
+        for sign in inner:
+            depth += (sign == "(") - (sign == ")")
+            if depth < 0:  # stored with its brackets turned round
+                return run
+        if (
+            depth
+            or not _EXERCISE_SIGN_RE.search(inner[1:])
+            or len(re.findall(_EXERCISE_ITEM, inner)) < 2
+            and not re.search(r"=$|[\^" + _RAISED_SIGNS + "]", inner)
+            or _TYPED_RTL_RE.fullmatch(inner)
+        ):
+            return run
+        # Exercises beside each other follow from right to left, each by itself.
+        for piece in _exercises_apart(inner):
+            if len(kept) < len(_RUN_STAND_INS):
+                stand_in = _RUN_STAND_INS[len(kept)]
+                kept[stand_in] = piece
+                run = run.replace(piece, stand_in, 1)
+        return run
+
+    line = _EXERCISE_RUN_RE.sub(shield_plain, line)
     return _FRACTION_RUN_RE.sub(shield, line), kept
 
 
@@ -518,7 +587,7 @@ def _visual_to_logical(
 
     if not force_rtl and not _is_rtl_line(line, rtl_context):
         return get_display(line, base_dir="L")
-    if _FRACTION_SLASH in line:
+    if _FRACTION_SLASH in line or _EXERCISE_SIGN_RE.search(line):
         shielded, kept = _shield_fraction_runs(line)
         if kept:
             turned = _visual_to_logical(shielded, mirror_brackets, rtl_context, True)
@@ -2188,6 +2257,72 @@ def _lift_footnotes(page: Any) -> list[str]:
     return [f"[^{label}]: {text}" if label else text for label, text in notes]
 
 
+def _is_level(c: dict) -> bool:
+    """Whether a character stands on a level line, and is not part of a watermark
+    or of a note pinned at an angle."""
+    matrix = c.get("matrix")
+    if not matrix:
+        return c.get("upright", True)
+    return matrix[0] > 0 and max(abs(matrix[1]), abs(matrix[2])) < 0.02 * matrix[0]
+
+
+# The slanted texts of this document so far: a watermark is written once.
+_slanted_texts: set[str] = set()
+
+
+def _lift_slanted_text(page: Any) -> list[str]:
+    """
+    Takes a watermark set across the page off it. Its letters, a few on each
+    line's height, came out inside the words they cross (a `l` in the middle of
+    `equations`), as lines of one letter and as tables around them.
+    """
+    slanted: dict[int, list[dict]] = {}
+    for c in page.chars:
+        matrix = c.get("matrix")
+        if matrix and c.get("upright", True) and abs(matrix[0]) > 0.01:
+            angle = math.degrees(math.atan2(matrix[1], matrix[0]))
+            if 25 < abs(angle) < 85:
+                slanted.setdefault(round(angle / 2), []).append(c)
+    blocks, lifted = [], set()
+    for steps, group in slanted.items():
+        # A few letters are the labels of a drawing, and those say where they are.
+        if sum(c["text"].isalpha() for c in group) < 8:
+            continue
+        theta = math.radians(steps * 2)
+        size = sorted(c["size"] for c in group)[len(group) // 2]
+        placed = []
+        for c in group:
+            x, y = (c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2
+            placed.append(
+                (x * math.cos(theta) - y * math.sin(theta), x * math.sin(theta) + y * math.cos(theta), c)
+            )
+        placed.sort(key=lambda item: item[1])
+        lines: list[list[tuple[float, float, dict]]] = []
+        for item in placed:
+            if lines and item[1] - lines[-1][-1][1] <= 0.6 * size:
+                lines[-1].append(item)
+            else:
+                lines.append([item])
+        block = _note_markdown(lines, size)
+        if block:
+            blocks.append(block)
+        lifted.update(id(c) for c in group)
+    if lifted:
+        page.objects["char"] = [c for c in page.chars if id(c) not in lifted]
+    return blocks
+
+
+def _once(blocks: list[str]) -> list[str]:
+    """The slanted texts that no earlier page had."""
+    new = []
+    for block in blocks:
+        key = "".join(sorted(ch for ch in block if ch.isalnum()))
+        if key not in _slanted_texts:
+            _slanted_texts.add(key)
+            new.append(block)
+    return new
+
+
 def _lift_tilted_notes(page: Any) -> list[str]:
     """
     Takes text set at a slight angle off the page and returns it as quoted
@@ -2325,46 +2460,264 @@ _SYMBOL_FONT_SIGNS = {
     ("wingdings", "\uf0fc"): "✓",
     ("wingdings2", "\uf04f"): "✗",
     ("wingdings2", "\uf050"): "✓",
-    # Symbol, the font Word's equation editor takes its signs from: without
-    # them `2×4` came out as `24`. Its bullet (F0B7) is left to the bullet rules.
-    **{
-        ("symbol", code): sign
-        for code, sign in {
-            "\uf02b": "+", "\uf02d": "−", "\uf03c": "<", "\uf03d": "=", "\uf03e": ">",
-            "\uf0a3": "≤", "\uf0b0": "°", "\uf0b1": "±", "\uf0b3": "≥", "\uf0b4": "×",
-            "\uf0b8": "÷", "\uf0b9": "≠", "\uf0bb": "≈", "\uf0d6": "√",
-        }.items()
-    },
+    ("wingdings", "\uf09e"): "·",
+    ("wingdings2", "\uf038"): "⊙",
+}
+# Symbol, the font Word's equation editor takes its signs from: without them
+# `2×4` came out as `24`. The font's own code of each sign; a file gives it as it
+# is or moved to the private-use area. Its bullet (B7) is left to the bullet rules.
+_SYMBOL_CODES = {
+    **dict(zip(range(0x61, 0x7B), "αβχδεφγηιϕκλμνοπθρστυϖωξψζ")),
+    **{0x41 + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".index(a): b for a, b in zip("DFGLPQSUWXY", "ΔΦΓΛΠΘΣΥΩΞΨ")},
+    0x28: "(", 0x29: ")", 0x2B: "+", 0x2C: ",", 0x2D: "−", 0x2E: ".", 0x2F: "/", 0x3A: ":",
+    0x3C: "<", 0x3D: "=", 0x3E: ">", 0x40: "≅", 0x5B: "[", 0x5D: "]", 0x5E: "⊥", 0x7B: "{",
+    0x7C: "|", 0x7D: "}", 0x7E: "∼", 0xA3: "≤", 0xA5: "∞", 0xAB: "↔", 0xAC: "←", 0xAD: "↑",
+    0xAE: "→", 0xAF: "↓", 0xB0: "°", 0xB1: "±", 0xB3: "≥", 0xB4: "×", 0xB8: "÷", 0xB9: "≠",
+    0xBA: "≡", 0xBB: "≈", 0xBC: "…", 0xC7: "∩", 0xC8: "∪", 0xCC: "⊂", 0xCE: "∈", 0xCF: "∉",
+    0xD0: "∠", 0xD6: "√", 0xD7: "·", 0xDB: "⇔", 0xDE: "⇒",
+}
+# The pieces a tall bracket is put together from, one below the other.
+_SYMBOL_BRACKET_PIECES = {
+    code: sign
+    for codes, sign in (
+        (range(0xE6, 0xE9), "("), (range(0xE9, 0xEC), "["), (range(0xEC, 0xEF), "{"),
+        (range(0xF6, 0xF9), ")"), (range(0xF9, 0xFC), "]"), (range(0xFC, 0xFF), "}"),
+    )
+    for code in codes
+}
+# MathMagic, the equation editor of schoolbooks set in InDesign. Its fonts keep
+# their signs at the codes of ordinary letters: `5·3` came out as `5$3`, and
+# nothing in the text shows that a sign is wrong. Read off the pages.
+_MATHMAGIC_SIGNS = {
+    "binary": {"$": "·", "#": "×", "'": "÷", "5": "⊕", "9": "⊙", ")": "∗", "!": "±"},
+    "relation": {"#": "≤", "$": "≥", "A": "⋈"},
+    "extra": {"B": "∢", "1": "<", "2": ">"},
+    "arrow": {'"': "→"},
+    "etc": {"Y": "■", "T": "▲", "I": "♠", "_": "★", "[": "♦", "F": "♣", "c": "°", "]": "∢"},
+    "greek": {a: b for a, b in zip("abcdrDl", "αβγδπΔλ") if a not in "l"},
+    "variablea": {"^": "(", "h": ")", "c": "(", "m": ")", "a": "(", "k": ")"},
+    "variableb": {"6": "[", "@": "]", "8": "[", "B": "]"},
 }
 
 
-def _name_symbol_font_signs(page: Any) -> bool:
-    """Gives a heart, tick or cross drawn with a symbol font its real character.
-    Returns whether there was one."""
-    named = False
+def _symbol_font_sign(font: str, text: str) -> str | None:
+    """The sign that a symbol font draws for this character, if it is known."""
+    sign = _SYMBOL_FONT_SIGNS.get((font, text))
+    if sign:
+        return sign
+    if len(text) != 1:
+        return None
+    if font in ("symbol", "symbolps"):
+        code = ord(text) - 0xF000 if "\uf000" <= text <= "\uf0ff" else ord(text)
+        # A letter as it is may be a letter: the file says so.
+        return _SYMBOL_CODES.get(code) if code != ord(text) else None
+    if font.startswith("mm"):
+        return _MATHMAGIC_SIGNS.get(re.sub("^mma?", "", font), {}).get(text)
+    return None
+
+
+def _join_bracket_pieces(page: Any) -> bool:
+    """One bracket in place of the pieces a tall one is drawn from."""
+    pieces: dict[tuple[str, int], list[dict]] = {}
     for c in page.chars:
-        if _PUA_PATTERN.match(c["text"]):
-            font = re.sub(r"[^a-z0-9]", "", c["fontname"].split("+")[-1].lower())
-            font = font.removesuffix("regular").removesuffix("mt")
-            sign = _SYMBOL_FONT_SIGNS.get((font, c["text"]))
+        if len(c["text"]) == 1 and "\uf0e6" <= c["text"] <= "\uf0fe" and "symbol" in c["fontname"].lower():
+            sign = _SYMBOL_BRACKET_PIECES.get(ord(c["text"]) - 0xF000)
             if sign:
-                c["text"] = sign
-                named = True
-                # Drawn larger than the words around it, it was read as a line
-                # of its own: it takes the height of the nearest letter.
-                level = [
-                    d
-                    for d in page.chars
-                    if d["text"].isalpha()
-                    and d["top"] < (c["top"] + c["bottom"]) / 2 < d["bottom"]
-                    and max(d["x0"] - c["x1"], c["x0"] - d["x1"]) < 1.5 * c["size"]
-                ]
-                if level:
-                    beside = min(level, key=lambda d: max(d["x0"] - c["x1"], c["x0"] - d["x1"]))
-                    for edge in ("top", "bottom", "doctop", "size"):
-                        if edge in beside:
-                            c[edge] = beside[edge]
+                pieces.setdefault((sign, round(c["x0"])), []).append(c)
+    gone: set[int] = set()
+    for (sign, _x), group in pieces.items():
+        group.sort(key=lambda c: c["top"])
+        tall: list[list[dict]] = []
+        for c in group:
+            if tall and c["top"] - tall[-1][-1]["bottom"] < 0.5 * c["size"] and c["text"] != tall[-1][0]["text"]:
+                tall[-1].append(c)
+            else:
+                tall.append([c])
+        for parts in tall:
+            first, middle = parts[0], (parts[0]["top"] + parts[-1]["bottom"]) / 2
+            _move_to(first, middle - first["size"] / 2, middle + first["size"] / 2)
+            first["text"] = sign
+            gone.update(id(c) for c in parts[1:])
+    if gone:
+        page.objects["char"] = [c for c in page.chars if id(c) not in gone]
+    return bool(pieces)
+
+
+def _move_to(c: dict, top: float, bottom: float) -> None:
+    """Puts a character on another level."""
+    if "doctop" in c:
+        c["doctop"] += top - c["top"]
+    c["top"], c["bottom"] = top, bottom
+
+
+def _name_symbol_font_signs(page: Any) -> bool:
+    """Gives a heart, tick, cross or sign of arithmetic drawn with a symbol font
+    its real character. Returns whether there was one."""
+    for c in page.chars:
+        # An equation pasted into Word may be turned by a millionth of a degree.
+        # That is no longer "upright", and its digits were read one by one.
+        if not c.get("upright", True) and _is_level(c):
+            c["upright"] = True
+    named = _join_bracket_pieces(page)
+    for c in page.chars:
+        if "\U0001d400" <= c["text"] <= "\U0001d7ff" or c["text"] == "\u210e":
+            # Word's italic and bold letters and digits of an equation.
+            c["text"] = unicodedata.normalize("NFKC", c["text"])
+            continue
+        if not c["text"].strip() or c["text"].isalnum() and "MM" not in c["fontname"]:
+            continue
+        font = re.sub(r"[^a-z0-9]", "", c["fontname"].split("+")[-1].lower())
+        font = font.removesuffix("regular").removesuffix("mt")
+        sign = _symbol_font_sign(font, c["text"])
+        if sign:
+            c["text"] = sign
+            named = True
+            # Drawn larger than the words around it, it was read as a line
+            # of its own: it takes the height of the nearest letter. A tall
+            # bracket reaches up from its own height.
+            tall = font.startswith("mm") and "variable" in font
+            middle = c["top"] if tall else (c["top"] + c["bottom"]) / 2
+            level = [
+                d
+                for d in page.chars
+                if d["text"].isalnum() if d is not c
+                if d["top"] < middle < d["bottom"]
+                and max(d["x0"] - c["x1"], c["x0"] - d["x1"]) < 1.5 * c["size"]
+            ]
+            if level:
+                beside = min(level, key=lambda d: max(d["x0"] - c["x1"], c["x0"] - d["x1"]))
+                for edge in ("top", "bottom", "doctop", "size"):
+                    if edge in beside:
+                        c[edge] = beside[edge]
     return named
+
+
+def _write_powers(page: Any) -> bool:
+    """
+    Writes a raised number on the line of what it stands on: `5²`, `(a + 1)²`,
+    `2ⁿ`. The number is a small character above the line, and came out as an
+    ordinary digit: `5² · 3` was read as `52 · 3`, which looks like an exercise
+    and is another one.
+
+    It is raised when it is set smaller and higher than the digit, unknown or
+    closing bracket it touches. The number of a footnote stands on a word, and
+    the upper number of a fraction has a rule, a slash or another small number
+    below it: neither is a power. Returns whether there was one.
+    """
+    ink = sorted((c for c in page.chars if c["text"].strip() and _is_level(c)), key=lambda c: c["x1"])
+    if len({round(c["size"]) for c in ink}) < 2:
+        return False
+    ends = [c["x1"] for c in ink]
+    rules = [
+        s for kind in ("rect", "line", "curve") for s in page.objects.get(kind, [])
+        if s["bottom"] - s["top"] < 2 and 3 < s["x1"] - s["x0"] < 200
+    ]
+
+    def beside(x: float, reach: float) -> list[dict]:
+        return ink[bisect.bisect_left(ends, x - reach) : bisect.bisect_right(ends, x + 0.45 * reach)]
+
+    def word_before(c: dict) -> str:
+        text, at = "", c
+        while len(text) < 4:
+            before = [
+                o for o in beside(at["x0"], 0.25 * c["size"])
+                if o is not at and o["x0"] < at["x0"] and abs(o["bottom"] - c["bottom"]) < 0.1 * c["size"]
+            ]
+            if not before or not before[0]["text"].isalpha():
+                break
+            at = max(before, key=lambda o: o["x1"])
+            text = at["text"] + text
+        return text
+
+    def closes_a_sum(c: dict) -> bool:
+        line = sorted(
+            (o for o in ink if o["x0"] < c["x0"] and abs(o["bottom"] - c["bottom"]) < 0.35 * c["size"]),
+            key=lambda o: -o["x0"],
+        )
+        depth, inside = 1, ""
+        other = "(" if c["text"] == ")" else ")"  # some files store them mirrored
+        for o in line[:40]:
+            depth += (o["text"] == c["text"]) - (o["text"] == other)
+            if not depth:
+                if not inside:  # `(3/5)²` as a stacked fraction: above and below the line
+                    inside = "".join(
+                        i["text"] for i in ink
+                        if o["x1"] - 1 < i["x0"] and i["x1"] < c["x0"] + 1
+                        and abs(i["top"] + i["bottom"] - c["top"] - c["bottom"]) < 2.4 * c["size"]
+                    )
+                return bool(re.search(r"[\dA-Za-z\u2610]", inside)) and not re.search("[\u05d0-\u05ea]|[A-Za-z]{3}", inside)
+            inside += o["text"]
+        return False
+
+    powers: dict[int, tuple[dict, bool]] = {}  # id -> what it stands on, raised twice
+    order = sorted(ink, key=lambda c: c["x0"])
+    for c in order:
+        if c["text"] not in _RAISED and not re.fullmatch("[a-zA-Z]", c["text"]):
+            continue
+        for base in reversed(beside(c["x0"], 0.35 * c["size"])):
+            if base is c or base["x0"] >= c["x0"]:
+                continue
+            if id(base) in powers and abs(base["bottom"] - c["bottom"]) < 0.15 * c["size"]:
+                powers[id(c)] = powers[id(base)]
+                break
+            lift = base["bottom"] - c["bottom"]
+            if not (c["size"] < 0.85 * base["size"] and 0.2 * base["size"] < lift < (1.4 if base["text"] in "()" else 0.95) * base["size"]):
+                continue
+            if id(base) in powers:
+                powers[id(c)] = (powers[id(base)][0], True)
+                break
+            text = base["text"]
+            if not (
+                text.isdigit() or text in "()" and closes_a_sum(base)
+                or re.fullmatch("[A-Za-z\u03b1-\u03c9]", text)
+                and (len(word_before(base)) < 2 and not re.fullmatch("[a-z]", c["text"]) or c["text"] == "n")
+            ) or c["text"] not in _RAISED and not text.isalnum():
+                continue
+            if c["text"].isalpha() and any(  # `1st`, `2nd`
+                o["text"].isalpha() and abs(o["bottom"] - c["bottom"]) < 1
+                and -1 <= max(o["x0"] - c["x1"], c["x0"] - o["x1"]) < 0.3 * c["size"]
+                for o in ink if o is not c
+            ):
+                continue
+            middle = (c["x0"] + c["x1"]) / 2
+            if any(
+                rule["x0"] - 1 < middle < rule["x1"] + 1 and -1.5 < rule["top"] - c["bottom"] < 0.35 * base["size"]
+                for rule in rules
+            ) or any(
+                o["size"] < 0.85 * base["size"]
+                and o["x0"] < c["x1"] and o["x1"] > c["x0"] and c["bottom"] - 0.3 * c["size"] < o["top"] < base["bottom"]
+                or o["text"] in "/\u2044" and 0 <= o["x0"] - c["x0"] < 1.6 * c["size"]
+                and abs(o["bottom"] - base["bottom"]) < 0.5 * base["size"]
+                for o in ink if o is not c
+            ):
+                break
+            powers[id(c)] = (base, False)
+            break
+    if not powers:
+        return False
+    runs: dict[int, list[dict]] = {}
+    for c in order:
+        if id(c) in powers:
+            runs.setdefault(id(powers[id(c)][0]), []).append(c)
+    for run in runs.values():
+        if not any(c["text"].isalnum() or c["text"] == "\u2610" for c in run):
+            continue  # the dash after the page number in `- 127 -`
+        base, twice = powers[id(run[0])][0], any(powers[id(c)][1] for c in run)
+        plain = twice or any(c["text"] not in _RAISED for c in run)
+        deep = False
+        for i, c in enumerate(run):
+            text = c["text"]
+            if plain:
+                up = powers[id(c)][1]
+                text = ("^(" if len(run) > 1 else "^") * (not i) + "^" * (up and not deep) + text + ")" * (len(run) > 1 and c is run[-1])
+                deep = up
+            else:
+                text = _RAISED[text]
+            c["text"] = text
+            for key in ("top", "bottom", "doctop", "size", "fontname", "matrix", "y0", "y1"):
+                if key in base:
+                    c[key] = base[key]
+    return True
 
 
 def _drop_letters_drawn_twice(page: Any) -> bool:
@@ -2893,19 +3246,92 @@ def _lift_margin_labels(page: Any) -> list[str]:
 
 # What may stand above or below a fraction bar. Not Hebrew: a short rule between
 # two words is an underline or a table border far more often than a fraction.
-_FRACTION_TERM_RE = re.compile(r"[\dA-Za-z?□.,()+×·÷−–\- ]*[\dA-Za-z?□][)]?")
-_FRACTION_OPERATOR_RE = re.compile(r"[+×·÷−–\-]")
+_FRACTION_TERM_RE = re.compile(
+    r"[\dA-Za-zα-ωΔ?□☐.,()+×·⋅∙÷−–\- °√" + _RAISED_SIGNS + r"]*[\dA-Za-zα-ωΔ?□☐°" + _RAISED_SIGNS + r"][)]?[" + _RAISED_SIGNS + "]*"
+)
+_FRACTION_OPERATOR_RE = re.compile(r"[+×·⋅∙÷−–\-]")
 
 
 def _fraction_term(chars: list[dict]) -> str | None:
     """The text of one side of a fraction bar, or None when it cannot be one."""
     # One line only, so that the terms of a sum written in columns are not one.
-    if not chars or max(c["top"] for c in chars) - min(c["top"] for c in chars) > 2:
+    # A sign may come from a font of its own, whose letters stand higher.
+    level = [c["top"] for c in chars if not _FRACTION_OPERATOR_RE.match(c["text"])]
+    if not level or max(level) - min(level) > 2 or any(
+        not min(level) - 4 < c["top"] < max(level) + 4 for c in chars
+    ):
         return None
     text = "".join(c["text"] for c in sorted(chars, key=lambda c: c["x0"]))
     if not _FRACTION_TERM_RE.fullmatch(text) or _FRACTION_OPERATOR_RE.match(text):
         return None  # `+15` above a rule is a sum written in columns.
     return "(" + text + ")" if _FRACTION_OPERATOR_RE.search(text) else text
+
+
+def _write_blank_fraction_terms(page: Any) -> None:
+    """
+    Puts a box where a fraction beside an equals sign has nothing above or below
+    its rule: `3/6 = [ ]/[ ]`, which came out as `3/6 =`. The places to fill in
+    may be tinted with a gradient, which pdfplumber does not report, so what
+    counts is the rule. Its height tells it from a line for an answer: measured
+    on 300 pages of exercises, a fraction's rule runs 0.4 to 0.58 of the type
+    size below the top of the sign, an answer's from 0.76.
+    """
+    signs = [c for c in page.chars if c["text"] == "=" and _is_level(c)]
+    if not signs:
+        return
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    rules = [
+        s for kind in ("rect", "line", "curve") for s in page.objects.get(kind, [])
+        if s["bottom"] - s["top"] < 2 and 6 < s["x1"] - s["x0"] < 60
+    ]
+    added = []
+    for rule in rules:
+        y, middle = (rule["top"] + rule["bottom"]) / 2, (rule["x0"] + rule["x1"]) / 2
+        sign = next(
+            (
+                c for c in signs
+                if 0.38 < (y - c["top"]) / c["size"] < 0.6
+                and -1 < max(rule["x0"] - c["x1"], c["x0"] - rule["x1"]) < 1.5 * c["size"]
+            ),
+            None,
+        )
+        if sign is None or rule["x1"] - rule["x0"] > 3 * sign["size"]:
+            continue
+        size = sign["size"]
+        if any(  # the edge of a frame
+            other is not rule and abs(other["x0"] - rule["x0"]) < 2 and abs(other["x1"] - rule["x1"]) < 2
+            and 2 < abs((other["top"] + other["bottom"]) / 2 - y) < 2 * size
+            for other in rules
+        ):
+            continue
+        over = [c for c in ink if rule["x0"] - 1 < (c["x0"] + c["x1"]) / 2 < rule["x1"] + 1]
+        sides = [
+            [c for c in over if 0 < way * ((c["top"] + c["bottom"]) / 2 - y) < 1.3 * size]
+            for way in (-1, 1)
+        ]
+        if all(sides) or any(c["top"] < y < c["bottom"] and not c["text"].isdigit() for c in over):
+            continue
+        for way, side in zip((-1, 1), sides):
+            if side:
+                continue
+            top = y + way * 0.6 * size - size / 2
+            added.append(
+                {**sign, "text": "\u2610", "x0": rule["x0"] + 0.5, "x1": rule["x1"] - 0.5,
+                 "top": top, "bottom": top + size, "doctop": sign["doctop"] + top - sign["top"],
+                 "width": rule["x1"] - rule["x0"] - 1, "adv": rule["x1"] - rule["x0"] - 1}
+            )
+            for kind in ("rect", "curve"):  # the box itself, where one is drawn
+                if kind in page.objects:
+                    page.objects[kind] = [
+                        s for s in page.objects[kind]
+                        if not (
+                            s["bottom"] - s["top"] > 4 and s["x1"] - s["x0"] < 1.8 * (rule["x1"] - rule["x0"])
+                            and s["x0"] < middle < s["x1"] and s["top"] < top + size / 2 < s["bottom"]
+                        )
+                    ]
+    if added:
+        page.objects["char"] = page.chars + added
+        page.flush_cache(["_rect_edges", "_curve_edges", "_edges"])
 
 
 def _fold_stacked_fractions(page: Any) -> bool:
@@ -2920,21 +3346,21 @@ def _fold_stacked_fractions(page: Any) -> bool:
     numbers, touching no other rule (a cell border does), with one of them
     close above it and the other close below.
     """
-    for c in page.chars:
-        # Word's bold digits in an exercise are signs of their own (`𝟕`).
-        if "\U0001d7ce" <= c["text"] <= "\U0001d7ff":
-            c["text"] = unicodedata.normalize("NFKC", c["text"])
+    _write_blank_fraction_terms(page)
     bars, others = [], []
     for kind in ("rect", "line", "curve"):
         for shape in page.objects.get(kind, []):
             width = shape["x1"] - shape["x0"]
             if shape["bottom"] - shape["top"] < 2 and 3 < width < 120:
                 bars.append(shape)
-            else:
+            elif not (
+                kind == "curve" and shape.get("fill") and not shape.get("stroke")
+                and min(width, shape["bottom"] - shape["top"]) > 2.5
+            ):  # a filled leaf or letter of a drawing behind the text borders nothing
                 others.append(shape)
     if not bars:
         return False
-    ink = [c for c in page.chars if c["text"].strip() and c.get("upright", True)]
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
 
     def touches(bar: dict, shape: dict) -> bool:
         if shape["x1"] - shape["x0"] > 5 and shape["bottom"] - shape["top"] > 5:
@@ -3561,7 +3987,11 @@ def _lift_column_sums(page: Any) -> bool:
     if not any(c["text"] in _SUM_SIGNS for c in ink):
         return False
     blanks, boxed = _drawn_blank_digits(page, ink)
-    ink += blanks
+    # Squared paper: the digits stand in squares too, and an empty square is
+    # paper, not a digit to fill in.
+    squared = len(boxed) > 0.5 * sum(c["text"].isdigit() for c in ink)
+    if not squared:
+        ink += blanks
     signs = set("0123456789.," + _SUM_SIGNS + _BLANK_DIGITS)
     used: set[int] = set()
     drawn: set[int] = set()
@@ -3754,8 +4184,8 @@ def _lift_column_sums(page: Any) -> bool:
             for row in numbers[: len(rows) - answers]
         ):
             continue  # A number under the sign: the side of an operation table.
-        if sum(id(c) in boxed for c in digits) > 0.5 * len(digits):
-            continue  # Squared paper: its grid keeps the columns.
+        if not squared and sum(id(c) in boxed for c in digits) > 0.5 * len(digits):
+            continue  # A grid with numbers in it, on a page of other things.
         # A step of a long division: a rule over its first number, or more than
         # two numbers above the rule of a subtraction, or one below it.
         roof = min(c["top"] for c in rows[0])
@@ -3841,6 +4271,416 @@ def _lift_column_sums(page: Any) -> bool:
     if shown:
         page.objects["image"] = [i for i in page.objects["image"] if id(i) not in shown]
     page.flush_cache(["_rect_edges", "_curve_edges", "_edges"])
+    return True
+
+
+def _close_exercise_gaps(page: Any) -> None:
+    """
+    Widens the signs of an exercise up to the numbers beside them. The room
+    around `=` is the same down a sheet of exercises, and was taken for the
+    space between two columns: `5\u00b3` and `= [ ]` came out in two cells.
+    """
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    walls = [
+        s for kind in ("rect", "line", "curve") for s in page.objects.get(kind, [])
+        if s["x1"] - s["x0"] < 2 and s["bottom"] - s["top"] > 6
+    ]
+    # A real table may have a column of signs: its rules are walls.
+    rows: dict[int, list[dict]] = {}
+    for c in ink:
+        rows.setdefault(round((c["top"] + c["bottom"]) / 8), []).append(c)
+
+    def is_term(c: dict, strict: bool) -> bool:
+        first = c["text"][0]
+        return (
+            first.isdigit() or first in "\u2610\u25ef()^\u00b0\u221a\u2220" or first in _RAISED_SIGNS
+            or not strict and bool(re.match("[A-Za-z\u0391-\u03c9.\u2026]", first))
+        )
+
+    for sign in ink:
+        if sign["text"] not in "+=<>\u2264\u2265\u2260\u00d7\u00f7\u00b7\u22c5\u2219\u2212\u2013-:\u2236":
+            continue
+        size, middle = sign["size"], (sign["top"] + sign["bottom"]) / 2
+        level = [
+            c for key in (-1, 0, 1) for c in rows.get(round((sign["top"] + sign["bottom"]) / 8) + key, [])
+            if c is not sign and abs((c["top"] + c["bottom"]) / 2 - middle) < 0.35 * size
+            and max(c["x0"] - sign["x1"], sign["x0"] - c["x1"]) < 2 * size
+        ]
+        before = max((c for c in level if c["x0"] < sign["x0"]), key=lambda c: c["x1"], default=None)
+        after = min((c for c in level if c["x0"] > sign["x0"]), key=lambda c: c["x0"], default=None)
+        strict = sign["text"] in "\u2013-:"
+        sides = [c is not None and is_term(c, strict) for c in (before, after)]
+        if not (all(sides) or sides[0] and sign["text"] == "="):
+            continue
+        for side, c in zip(("x0", "x1"), (before, after)):
+            if not c or not is_term(c, strict):
+                continue
+            edge = c["x1"] + 0.25 * size if side == "x0" else c["x0"] - 0.25 * size
+            wide = sign["x0"] - edge if side == "x0" else edge - sign["x1"]
+            if wide > 0 and not any(
+                min(edge, sign[side]) - 0.3 * size < w["x0"] < max(edge, sign[side]) + 0.3 * size
+                and w["top"] < middle < w["bottom"]
+                for w in walls
+            ):
+                sign[side] = edge
+
+
+def _level_item_letters(page: Any) -> None:
+    """
+    Puts the letter of an item (`\u05d0.`) on the level of the exercise left of it.
+    They are separate pieces of the page, a point apart, and the letters came
+    out as a line of their own: four letters under four exercises, those in the
+    opposite order.
+    """
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    marks = "\u2610\u25ef^" + _FRACTION_SLASH + _RAISED_SIGNS
+    signs = [c for c in ink if c["text"].isdigit() or c["text"][0] in "=)" + marks]
+    if not any(c["text"][0] in marks for c in signs):
+        return
+
+    def beside(c: dict, reach: float) -> list[dict]:
+        return [
+            o for o in ink
+            if o is not c and abs((o["top"] + o["bottom"] - c["top"] - c["bottom"]) / 2) < 0.4 * c["size"]
+            and max(o["x0"] - c["x1"], c["x0"] - o["x1"]) < reach * c["size"]
+        ]
+
+    for letter in ink:
+        if not re.fullmatch("[\u05d0-\u05ea]", letter["text"]):
+            continue
+        close = beside(letter, 0.4)
+        if len(close) != 1 or close[0]["text"] not in ".)":
+            continue
+        left = [o for o in beside(letter, 12) if o["x1"] < close[0]["x0"] + 1]
+        nearest = max(left, key=lambda o: o["x1"], default=None)
+        if nearest is None or not any(nearest is sign for sign in signs):
+            continue
+        step = nearest["bottom"] - letter["bottom"]
+        if not 0.2 < abs(step) < 0.4 * letter["size"]:
+            continue
+        for c in page.chars:
+            if (
+                abs(c["bottom"] - letter["bottom"]) < 0.5
+                and max(c["x0"] - letter["x1"], letter["x0"] - c["x1"]) < 0.4 * letter["size"]
+            ):
+                for side in ("top", "bottom", "doctop"):
+                    if side in c:
+                        c[side] += step
+
+
+def _boxes_of_lines(page: Any) -> list[dict]:
+    """The boxes drawn as four lines, as Word's equation editor draws them."""
+    seen = [
+        s for s in page.objects.get("line", []) if not _is_white(s.get("stroking_color"))
+    ]
+    flat = [s for s in seen if s["bottom"] - s["top"] < 0.6 and 6 < s["x1"] - s["x0"] < 200]
+    upright = sorted(
+        (s for s in seen if s["x1"] - s["x0"] < 0.6 and 6 < s["bottom"] - s["top"] < 60), key=lambda s: s["x0"]
+    )
+    boxes = []
+    for i, left in enumerate(upright):
+        for right in upright[i + 1 :]:
+            if right["x0"] - left["x0"] < 6 or abs(right["top"] - left["top"]) > 1.5 or abs(right["bottom"] - left["bottom"]) > 1.5:
+                continue
+            sides = [
+                next((f for f in flat if abs(f["x0"] - left["x0"]) < 2 and abs(f["x1"] - right["x0"]) < 2 and abs(f["top"] - y) < 2), None)
+                for y in (left["top"], left["bottom"])
+            ]
+            if all(sides):
+                boxes.append({
+                    **left, "x1": right["x0"], "stroke": True, "fill": False, "shapes": [left, right, *sides],
+                })
+            break
+    return boxes
+
+
+def _write_blank_powers(page: Any, boxes: list[dict]) -> list[dict]:
+    """
+    Writes the small boxes raised beside a number (`4³ = 2^[ ]`), and a raised
+    number beside a box (`[ ]² = 49`) as a power. Returns the boxes written.
+    """
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    signs = [c for c in ink if c["text"] in "=\u00b7\u22c5\u2219\u00d7:+\u2212"]
+    written, blanks = [], []
+    for box in boxes:
+        height = box["bottom"] - box["top"]
+        for base in ink:
+            size = base["size"]
+            if (
+                (base["text"].isdigit() or base["text"] == ")" or re.fullmatch("[a-z]", base["text"]))
+                and 0.4 * size < height < 0.9 * size and box["x1"] - box["x0"] < size
+                and -0.2 * size < box["x0"] - base["x1"] < 0.35 * size
+                and 0.25 * size < base["bottom"] - box["bottom"] < 0.9 * size
+                and any(abs(s["bottom"] - base["bottom"]) < 0.4 * size and abs(s["x0"] - box["x1"]) < 5 * size for s in signs)
+                and not any(_centre_in(c, box["x0"], box["top"], box["x1"], box["bottom"]) for c in ink)
+            ):
+                blanks.append({**base, "text": "^\u2610", "x0": box["x0"], "x1": box["x1"], "width": box["x1"] - box["x0"]})
+                written.append(box)
+                break
+    if blanks:
+        page.objects["char"] = page.chars + blanks
+    return written
+
+
+def _write_blank_rules(page: Any) -> bool:
+    """
+    Writes the line to fill in of an exercise (`5x = ____ + 2`) where it is drawn
+    and not typed: it came out as `5x = + 2`. It lies at the foot of a sign of
+    arithmetic and beside it, with nothing on it or under it, and touches no
+    other line. Returns whether there was one.
+    """
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    signs = [c for c in ink if c["text"] in "=+\u00d7\u00f7\u2212\u00b7\u22c5<>"]
+    if not signs:
+        return False
+    shapes = [s for kind in ("rect", "line", "curve") for s in page.objects.get(kind, [])]
+    added: list[dict] = []
+    for rule in shapes:
+        width, y = rule["x1"] - rule["x0"], (rule["top"] + rule["bottom"]) / 2
+        if rule["bottom"] - rule["top"] > 1.6 or not 8 < width < 110:
+            continue
+        beside = [
+            c for c in signs
+            if -0.35 * c["size"] < y - c["bottom"] < 0.25 * c["size"] and width > 1.1 * c["size"]
+            and -1 < max(rule["x0"] - c["x1"], c["x0"] - rule["x1"]) < 1.3 * c["size"]
+        ]
+        if not beside:
+            continue
+        model = beside[0]
+        size = model["size"]
+        if any(
+            rule["x0"] - 1 < (c["x0"] + c["x1"]) / 2 < rule["x1"] + 1 and y - 1.1 * size < (c["top"] + c["bottom"]) / 2 < y + 1.1 * size
+            for c in ink
+        ) or not any(
+            c["text"].isalnum() and abs(c["bottom"] - model["bottom"]) < 0.3 * size
+            and max(c["x0"] - model["x1"], model["x0"] - c["x1"]) < 1.5 * size and not "\u05d0" <= c["text"] <= "\u05ea"
+            for c in ink
+        ):
+            continue
+        if any(
+            other is not rule and other["x0"] < rule["x1"] + 1 and other["x1"] > rule["x0"] - 1
+            and other["top"] < y + 1.5 and other["bottom"] > y - 1.5
+            and not (abs(other["x0"] - rule["x0"]) < 1 and abs(other["x1"] - rule["x1"]) < 1)
+            and not (other["x0"] < rule["x0"] - 5 and other["x1"] > rule["x1"] + 5 and other["bottom"] - other["top"] > 2 * size)
+            for other in shapes
+        ) or any(abs(a["x0"] - rule["x0"]) < 3 and abs(a["bottom"] - model["bottom"]) < 2 for a in added):
+            continue
+        added.append(
+            {**model, "text": "____", "x0": rule["x0"] + 0.5, "x1": rule["x1"] - 0.5,
+             "width": width - 1, "adv": width - 1, "_rule": rule}
+        )
+    if not added:
+        return False
+    drawn = {id(a.pop("_rule")) for a in added}
+    page.objects["char"] = [
+        c for c in page.chars
+        # the spaces that were underlined
+        if c["text"].strip() or not any(
+            a["x0"] - 1 < (c["x0"] + c["x1"]) / 2 < a["x1"] + 1 and abs(c["bottom"] - a["bottom"]) < a["size"] for a in added
+        )
+    ] + added
+    for kind in ("rect", "line", "curve"):
+        if kind in page.objects:
+            page.objects[kind] = [s for s in page.objects[kind] if id(s) not in drawn]
+    page.flush_cache(["_rect_edges", "_curve_edges", "_edges"])
+    return True
+
+
+def _write_blank_boxes(page: Any) -> bool:
+    """
+    Writes the empty boxes of exercises (`32 = [ ] \u00d7 5 + [ ]`) as characters.
+    A box is drawn, not typed, so the exercise lost its blanks and with them
+    its sense: `32 = \u00d7 5 +`. A box counts when it is empty, stands apart from
+    other boxes (a table's cells and squared paper touch) and has a sign of
+    arithmetic right beside it on its own level, or a number on both sides. A
+    number on one side is the length of a rectangle's side.
+    Returns whether there was one.
+    """
+    ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    near = [c for c in ink if c["text"] in "0123456789+-\u2212\u2013\u00d7\u00f7:=<>"]
+    if not near:
+        return False
+    boxes: dict[tuple, dict] = {}
+    for kind in ("rect", "curve"):
+        for shape in page.objects.get(kind, []):
+            width, height = shape["x1"] - shape["x0"], shape["bottom"] - shape["top"]
+            seen = (shape.get("stroke") and not _is_white(shape.get("stroking_color"))) or (
+                shape.get("fill") and not _is_white(shape.get("non_stroking_color"))
+            )
+            if kind == "curve" and seen and width and height:
+                # A box or a circle, not a leaf of a watermark: every point of
+                # its outline is far from the middle.
+                around = [
+                    (abs(2 * (x - shape["x0"]) / width - 1), abs(2 * (y - shape["top"]) / height - 1))
+                    for x, y in shape.get("pts", [])
+                ]
+                seen = len(around) >= 4 and all(0.95 < x * x + y * y < 2.3 for x, y in around) and (
+                    0.8 < width / height < 1.25 or any(min(x, y) > 0.75 for x, y in around)
+                )
+                shape["round"] = seen and not any(min(x, y) > 0.8 for x, y in around)
+            if seen and 8 < height < 60 and 0.6 * height < width < 9 * height:
+                key = tuple(round(shape[side] / 3) for side in ("x0", "top", "x1", "bottom"))
+                boxes.setdefault(key, {**shape, "shapes": []})["shapes"].append(shape)
+    for box in _boxes_of_lines(page):
+        key = tuple(round(box[side] / 3) for side in ("x0", "top", "x1", "bottom"))
+        boxes.setdefault(key, box)
+    raised = _write_blank_powers(page, list(boxes.values()))
+    boxes = {key: box for key, box in boxes.items() if not any(box is other for other in raised)}
+    if raised:
+        ink = [c for c in page.chars if c["text"].strip() and _is_level(c)]
+    found = []
+    waiting = []
+    sides = {id(shape) for box in [*raised, *boxes.values()] for shape in box["shapes"]}
+    bars = [
+        s for kind in ("rect", "line", "curve") for s in page.objects.get(kind, [])
+        if s["bottom"] - s["top"] < 2.5 and 6 < s["x1"] - s["x0"] < 80 and id(s) not in sides
+    ]
+    for box in boxes.values():
+        x0, top, x1, bottom = box["x0"], box["top"], box["x1"], box["bottom"]
+        if any(_centre_in(c, x0, top, x1, bottom) for c in ink):
+            continue
+        if any(
+            other is not box
+            and other["x0"] < x1 + 1.5 and other["x1"] > x0 - 1.5
+            and other["top"] < bottom + 1.5 and other["bottom"] > top - 1.5
+            and not (abs(other["x0"] - x0) < 3 and abs(other["x1"] - x1) < 3 and abs(other["top"] - top) < 3)
+            for other in boxes.values()
+        ):
+            continue
+        level = [
+            c for c in near
+            if top < (c["top"] + c["bottom"]) / 2 < bottom
+            and 0.7 * c["size"] < bottom - top < 3.5 * c["size"]
+            and max(c["x0"] - x1, x0 - c["x1"]) < 1.45 * c["size"]
+        ]
+        # A power beside the box is not of its line.
+        level = [c for c in level if c["size"] > 0.8 * max(d["size"] for d in level)]
+        if any(
+            bar["x0"] < x0 + 2 and bar["x1"] > x1 - 2 and bar["x1"] - bar["x0"] < 4 * (x1 - x0)
+            and min(abs(bar["top"] - bottom), abs(top - bar["bottom"])) < 0.4 * (bottom - top)
+            # Across the bar, another box or a digit.
+            and any(
+                bar["x0"] - 1 < (o["x0"] + o["x1"]) / 2 < bar["x1"] + 1
+                and 0 < ((o["top"] + o["bottom"]) / 2 - bar["top"]) * (1 if bottom < bar["top"] + 2 else -1) < 1.3 * (bottom - top)
+                for o in [*boxes.values(), *(c for c in ink if c["text"].isdigit())]
+            )
+            and any(
+                c["text"] == "=" and abs((c["top"] + c["bottom"]) / 2 - bar["top"]) < 0.6 * c["size"]
+                and -4 * c["size"] < c["x0"] - bar["x1"] and c["x1"] - bar["x0"] < 4 * c["size"]
+                for c in near
+            )
+            for bar in bars
+        ):
+            _left_sums[0] += 1  # The half of a fraction: `[ ]/[ ]` is not written yet.
+        elif any(
+            c["text"] in "+=<>\u00d7\u00f7\u2212" or (
+                # `the area: [ ]` is no exercise, `56 : [ ]` is.
+                c["text"] in ":-\u2013" and any(
+                    d["text"].isdigit() and abs(d["bottom"] - c["bottom"]) < 0.3 * c["size"]
+                    and max(d["x0"] - c["x1"], c["x0"] - d["x1"]) < c["size"]
+                    for d in near
+                )
+            )
+            for c in level
+        ) or (
+            any(c["text"].isdigit() and c["x1"] <= x0 + 1 for c in level)
+            and any(c["text"].isdigit() and c["x0"] >= x1 - 1 for c in level)
+        ):
+            found.append((box, min(level, key=lambda c: max(c["x0"] - x1, x0 - c["x1"]))))
+        else:
+            waiting.append(box)
+    # `[ ] O [ ] = 3`: a box beside one that counts, with nothing or a comma or a
+    # point between them, is of the same exercise.
+    grown = True
+    while grown:
+        grown = False
+        for box in list(waiting):
+            for other, model in found:
+                left, right = sorted((box, other), key=lambda b: b["x0"])
+                if (
+                    -1 < right["x0"] - left["x1"] < 1.6 * model["size"]
+                    and abs(box["top"] + box["bottom"] - other["top"] - other["bottom"]) < model["size"]
+                    and box["bottom"] - box["top"] < 3.5 * model["size"]
+                ):
+                    found.append((box, model))
+                    waiting.remove(box)
+                    grown = True
+                    break
+    # The fill and the outline of one box may differ by a point.
+    kept: list[tuple[dict, dict]] = []
+    for box, model in found:
+        if not any(_overlap_share(box, other) > 0.6 for other, _ in kept):
+            kept.append((box, model))
+    drawn = {id(shape) for box in [*raised, *(box for box, _model in found)] for shape in box["shapes"]}
+    for kind in ("rect", "curve", "line"):
+        if kind in page.objects and drawn:
+            page.objects[kind] = [s for s in page.objects[kind] if id(s) not in drawn]
+    page.flush_cache(["_rect_edges", "_curve_edges", "_edges"])
+    if not kept:
+        return bool(raised)
+    blanks = [
+        {
+            **model, "text": "\u25ef" if box.get("round") else "\u2610", "x0": box["x0"] + 1, "x1": box["x1"] - 1,
+            "width": box["x1"] - box["x0"] - 2, "adv": box["x1"] - box["x0"] - 2,
+        }
+        for box, model in kept
+    ]
+    for blank in blanks:
+        # `[ ]² = 49`
+        middle = (blank["top"] + blank["bottom"]) / 2
+        for c in ink:
+            if (
+                c["text"] in _RAISED and c["size"] < 0.85 * blank["size"] and c["bottom"] < middle + 0.25 * blank["size"]
+                and c["top"] > middle - 1.6 * blank["size"] and -1 < c["x0"] - blank["x1"] < 0.4 * blank["size"]
+            ):
+                c["text"] = _RAISED[c["text"]]
+                c["size"] = blank["size"]
+                _move_to(c, blank["top"], blank["bottom"])
+    page.objects["char"] = page.chars + blanks
+    # The pieces of one exercise are text boxes placed by hand, a few points up
+    # or down: put on one level, or each would be a line of its own.
+    pieces = [c for c in ink if not c["text"].isalpha()] + blanks
+    settled: set[int] = set()
+    for blank in blanks:
+        if id(blank) in settled:
+            continue
+        settled.add(id(blank))
+        size, middle = blank["size"], (blank["top"] + blank["bottom"]) / 2
+        row = [blank]
+        while True:
+            left, right = min(c["x0"] for c in row), max(c["x1"] for c in row)
+            more = [
+                c for c in pieces
+                if id(c) not in settled and abs((c["top"] + c["bottom"]) / 2 - middle) < 0.45 * size
+                and max(c["x0"] - right, left - c["x1"]) < 1.5 * size
+            ]
+            if not more:
+                break
+            settled.update(map(id, more))
+            row += more
+        spaces = [
+            c for c in page.chars
+            if not c["text"].strip() and left - size < c["x0"] < right + size
+            and abs((c["top"] + c["bottom"]) / 2 - middle) < 0.45 * size
+        ]
+        # The room around the boxes is the same down a whole sheet, and would be
+        # taken for the space between two columns.
+        row.sort(key=lambda c: c["x0"])
+        for before, after in zip(row, row[1:]):
+            room = after["x0"] - before["x1"] - 0.3 * size
+            if room > 0 and after["text"] in "\u2610\u25ef":
+                after["x0"] -= room
+            elif room > 0 and before["text"] in "\u2610\u25ef":
+                before["x1"] += room
+        bottom = blank["bottom"]
+        for c in row + spaces:
+            step = bottom - c["bottom"]
+            for side in ("top", "bottom", "doctop"):
+                if side in c:
+                    c[side] += step
+            for side in ("y0", "y1"):
+                if side in c:
+                    c[side] -= step
     return True
 
 
@@ -4053,6 +4893,33 @@ def _align_mixed_size_baselines(page: Any) -> None:
             c["bottom"] = bottom
 
 
+_SUM_CHUNK_RE = re.compile(r"(?:(?<![A-Za-z])[A-Za-z](?![A-Za-z])|[^\u0590-\u05ffA-Za-z\n|\[\]])+")
+
+
+def _turn_sum_brackets(text: str) -> str:
+    """`3)4x - 5(` for `3(4x - 5)`: an exercise stored with every bracket mirrored."""
+
+    def turn(match: "re.Match[str]") -> str:
+        chunk = match.group(0)
+        if not re.search(r"\w\)[\w\u2212\u2013-]", chunk) or not re.search(r"[\w" + _RAISED_SIGNS + r"]\([=+\s\d\u2212\u2013-]?", chunk):
+            return chunk
+        if re.search(r"\)\s|\s\(", chunk) or not _EXERCISE_SIGN_RE.search(chunk) and "=" not in chunk:
+            return chunk
+        if re.search("[\u05d0-\u05ea]", match.string[: match.start()][-1:]):
+            return chunk
+        depth = 0
+        for sign in chunk:
+            depth += (sign == ")") - (sign == "(")
+            if depth < 0:
+                return chunk
+        return chunk if depth else chunk.translate({40: ")", 41: "("})
+
+    if ")" not in text:
+        return text
+    # One equation at a time: those beside it may be the right way round.
+    return re.sub(r"[^\s|]+", lambda m: _SUM_CHUNK_RE.sub(turn, m.group(0)), text)
+
+
 def _swap_reversed_brackets(text: str) -> str:
     """
     The text with the brackets of a Latin line turned the right way round where
@@ -4067,7 +4934,7 @@ def _swap_reversed_brackets(text: str) -> str:
     its own and stays.
     """
     out = []
-    for line in text.split("\n"):
+    for line in _turn_sum_brackets(text).split("\n"):
         if _RTL_CHAR_PATTERN.search(line) or ")" not in line:
             out.append(line)
             continue
@@ -4386,6 +5253,17 @@ def _extract_column_zones_text(region: Any) -> str | None:
     return "\n\n".join(texts) or None
 
 
+def _only_item_marks(chars: list[dict]) -> bool:
+    """Whether these characters are the numbers of a list (`\u05d0.` over `\u05d1.`):
+    they belong to what stands beside them and are not a column of their own."""
+    rows: dict[int, list[dict]] = {}
+    for c in chars:
+        if c["text"].strip():
+            rows.setdefault(round(c["bottom"] / 6), []).append(c)
+    marks = ["".join(c["text"] for c in sorted(row, key=lambda c: c["x0"])) for row in rows.values()]
+    return bool(marks) and all(re.fullmatch("[.)]?[\u05d0-\u05ea][\"'\u05f3\u05f4\u05d0-\u05ea]{0,2}[.)]?", m) for m in marks)
+
+
 def _extract_region_text(region: Any, depth: int = 0, max_depth: int = 2) -> str:
     """
     Extracts one region's (a page, or a crop of one) text, recursively
@@ -4408,6 +5286,10 @@ def _extract_region_text(region: Any, depth: int = 0, max_depth: int = 2) -> str
     first and the sidebar after it, whichever side it sits on.
     """
     gutter = _detect_column_gutter(region) if depth < max_depth else None
+    if gutter is not None and any(
+        _only_item_marks([c for c in region.chars if (c["x0"] < gutter[0]) == left]) for left in (True, False)
+    ):
+        gutter = None
     sidebar = _detect_sidebar_gutter(region) if gutter is None and depth < max_depth else None
     if gutter is None and sidebar is None:
         if depth > 0:
@@ -4521,12 +5403,17 @@ def _join_cell_lines(lines: list[str], bulleted: list[bool]) -> str:
     """
     A cell's lines as one line of Markdown. With two bulleted points or more,
     each starts its own line (`<br>`, since a table row cannot be broken);
-    run together, a list of eight topics read as one sentence.
+    run together, a list of eight topics read as one sentence. So do two
+    equations, one below the other: `10x–14=6x 4x=14` is neither of them.
     """
     if sum(bulleted) < 2:
-        return " ".join(
-            "• " + line if mark else line for line, mark in zip(lines, bulleted)
-        ).strip()
+        out, above = "", False
+        for line, mark in zip(lines, bulleted):
+            equation = bool(_WHOLE_EQUATION_RE.fullmatch(line.strip()))
+            between = "<br>" if above and equation else " "
+            out += (between if out else "") + ("• " + line if mark else line)
+            above = equation
+        return out.strip()
     items: list[str] = []
     for line, mark in zip(lines, bulleted):
         if mark:
@@ -5489,6 +6376,9 @@ def _is_option_row(raw_text: str) -> bool:
 _LIST_MARK_CELL_RE = re.compile(r"^(?:[(.]?(?:\d{1,2}|[א-ת])[.)]|[•●▪○◦■\-–*\uf0b7\uf0a7])$")
 
 
+_CUT_AT_SIGN_RE = re.compile(r"^[=+\u00d7\u00f7\u00b7\u22c5\u2219\u2212]\s*[\dA-Za-z(\u2610]|[\w)\u2610]\s*[+\u00d7\u00f7\u00b7\u22c5\u2219\u2212]$")
+
+
 def _is_table_by_position(rows: list[list[str]]) -> bool:
     """
     Whether rows cut into cells by the positions of words alone are a table.
@@ -5504,6 +6394,13 @@ def _is_table_by_position(rows: list[list[str]]) -> bool:
     # A letter-spaced title: nearly every word is one letter.
     words = " ".join(cell for row in rows for cell in row).split()
     if sum(len(w) == 1 and w.isalpha() for w in words) >= 0.7 * len(words):
+        return False
+    # Exercises cut in two at their signs: `5\u00b3` | `= [ ]`.
+    cut = sum(
+        1 for row in rows
+        if any(_CUT_AT_SIGN_RE.search(cell) for cell in row) and sum(map(bool, row)) > 1
+    )
+    if cut >= 0.5 * len(rows):
         return False
     steady = 0
     for column in zip(*rows):
@@ -6635,6 +7532,7 @@ class PdfConverter(DocumentConverter):
             _column_sums.clear()
             _column_sum_areas.clear()
             last_unaligned_sum_pages.clear()
+            _slanted_texts.clear()
             last_possible_sum_pages.clear()
             form_page_count = 0
             # Pages laid out as columns of running text; see the engine
@@ -6678,20 +7576,26 @@ class PdfConverter(DocumentConverter):
                         )
                         repaired_glyphs |= _name_symbol_font_signs(raw_page)
                         repaired_glyphs |= _drop_letters_drawn_twice(raw_page)
+                        repaired_glyphs |= _write_powers(raw_page)
                         _left_sums[0] = 0
                         _lifted_sizes.clear()
+                        slanted_blocks = _lift_slanted_text(raw_page)
                         # Before the fractions: `4` over the rule of a step
                         # and `1 3` below it are not 4/1.
                         repaired_glyphs |= _lift_long_divisions(raw_page)
                         repaired_glyphs |= _fold_stacked_fractions(raw_page)
                         repaired_glyphs |= _lift_column_sums(raw_page)
+                        repaired_glyphs |= _write_blank_boxes(raw_page)
+                        repaired_glyphs |= _write_blank_rules(raw_page)
+                        _level_item_letters(raw_page)
+                        _close_exercise_gaps(raw_page)
                         if _left_sums[0] or _unaligned_sums(raw_page):
                             last_unaligned_sum_pages.append(page_idx + 1)
                         elif _unaligned_sums(raw_page, ruled=False) or _sums_without_sign(raw_page):
                             last_possible_sum_pages.append(page_idx + 1)
                         passages = _find_passages(raw_page)
                         footnote_blocks = _lift_footnotes(raw_page)
-                        note_blocks = _lift_tilted_notes(raw_page)
+                        note_blocks = _once(slanted_blocks + _lift_tilted_notes(raw_page))
                         note_blocks += _lift_shaded_boxes(raw_page, passages)
                         note_blocks += footnote_blocks
                         margin_labels = _lift_margin_labels(raw_page)

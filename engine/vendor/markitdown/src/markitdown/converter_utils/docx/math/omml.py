@@ -257,9 +257,9 @@ class oMath2Latex(Tag2Method):
         the fraction object
         """
         c_dict = self.process_children_dict(elm)
-        pr = c_dict["fPr"]
-        latex_s = get_val(pr.type, default=F_DEFAULT, store=F)
-        return pr.text + latex_s.format(num=c_dict.get("num"), den=c_dict.get("den"))
+        pr = c_dict.get("fPr")  # optional: a plain fraction may come without it
+        latex_s = get_val(pr.type if pr else None, default=F_DEFAULT, store=F)
+        return (pr.text if pr else "") + latex_s.format(num=c_dict.get("num"), den=c_dict.get("den"))
 
     def do_func(self, elm):
         """

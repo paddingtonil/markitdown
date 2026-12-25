@@ -57,6 +57,22 @@ Importing the bundled Python writes `__pycache__` files for any module that has 
 
 The `images` column says whether a book was read from page images; a book that starts to be has lost its exact text, which the word counts hardly show.
 
+`tests/exercise_benchmark.py` counts the exercises of maths books that come out whole and in order. The other two benchmarks gave a good mark to a workbook in which `6 + 8 : 2 × 3` had become `2 x 3: +`: every digit was there. Results before and after the work of 2026-12-24:
+
+| Pages | Exercises | Before | New code, first sight | After fixing what it showed |
+| --- | --- | --- | --- | --- |
+| New typeset pages | 97 | 62% | 87% | 99% |
+| New scanned pages | 35 | 51% | 51% | 71% |
+| Scanned workbook used in development | 75 | 31% | – | 100% |
+| Other sets used in development, typeset | 162 | 16% | – | 96% |
+| Other sets used in development, scanned | 111 | 41% | – | 97% |
+
+So the scanned pages of an unknown book did not improve at first sight. They were few, and two of the six (dots between numbers; blurred powers) held most of the exercises. Of the nine scanned pages in all sets that still hold a wrong exercise, eight are named in a warning. Sets whose name begins with `blind` were transcribed before the code had seen the pages. Once the code has been improved on a set, its number no longer predicts a new book.
+
+The table gives what the converter and the OCR read. Through the whole app path, with its checks and repairs, the typeset sets give 249 of 259: see "Lost words that are not lost" for why a page can be read from its image instead.
+
+[docs/page-types.md](docs/page-types.md) lists the kinds of pages, how each is recognised and converted, the known faults by type and the known gaps.
+
 ## Regression testing
 
 ```
@@ -191,16 +207,22 @@ Not covered: text from the word-position "form" path's table cells and mirrored 
 
 ### PDFs with image-based numerals/content
 
-Some worksheets/documents render numbers (or other content) as individual images rather than font glyphs — e.g. decorative/hand-drawn-style numeral graphics rather than a text numeral. No text extraction approach (this app's, or any other, including Adobe's own copy-paste) can recover that content as text; it's invisible to the text layer entirely. This showed up on a real-world math worksheet PDF, where one page alone had ~200 embedded images and zero digit characters in its text layer despite clearly showing arithmetic problems when rendered. The only way to actually recover that content is OCR (image recognition) — see the OCR item below, which is exactly this same gap.
+Some worksheets/documents render numbers (or other content) as individual images rather than font glyphs — e.g. decorative/hand-drawn-style numeral graphics rather than a text numeral. No text extraction approach (this app's, or any other, including Adobe's own copy-paste) can recover that content as text; it's invisible to the text layer entirely. This showed up on a real-world math worksheet PDF, where one page alone had ~200 embedded images and zero digit characters in its text layer despite clearly showing arithmetic problems when rendered. The only way to actually recover that content is OCR (image recognition) — see "Text inside pictures" below.
 
 This isn't limited to numerals — diagrams, illustrations, and decorative graphics are equally invisible to text extraction, and **upstream `markitdown` gave no indication any of this was skipped**: the Markdown output looked like a complete transcription even on a page that was mostly pictures. `_pdf_converter.py` now counts `page.images` per page and appends a summary to the end of the document — total image count, page count, and a per-page breakdown — whenever a PDF has any. It doesn't recover the content (still needs OCR for that), but it makes the gap visible instead of silent, so a reader comparing the Markdown against the source PDF can see exactly which pages had visual content that didn't make it in, rather than only noticing something was missing by manually cross-checking. On the math worksheet PDF this surfaced 4,573 images across 38 of its 39 pages — a scale that wasn't obvious at all from the Markdown output alone before this change.
+
+**Text inside pictures** (`engine/picture_text.py`). In a survey of Hebrew teaching files about one page in ten was a typeset header over a picture that held the text itself. The header was delivered and the rest was at most an entry in the count of images. On the page's image, the letters the PDF holds as text are painted over; three rows of at least 14 letter-sized shapes inside a picture are text. Only the pictures of such a page are read with Indra, and what they say follows the page's own text, which stays exact. The pages are named in a warning; if they could not be read, the file goes to `.needsReview`. Places come from pdfium's own conversion, because a page may be turned or cropped: in a textbook with a shifted crop box the text was painted over beside the letters, and it was read a second time. What counts is the drawn shape, not the character, since a damaged font has letters that the file calls spaces. Leaves and solar panels in a photograph form rows too; when the OCR finds next to nothing there, the page raises no alarm. In that textbook a whole page of text that is part of a photograph now comes out. Finding them adds a few seconds to a book of 70 pages (49.5 s against 46.8 s for the whole conversion). `tests/picture_text_test.py`.
 
 ### Worksheet-style PDFs: empty grids and icon-font glyphs
 
 Two more artifacts specific to worksheet/form-style PDFs (grids, answer boxes, checklists), also found via the math worksheet PDF above, both fixed in `_pdf_converter.py`:
 
 - **Blank answer grids misdetected as data tables.** The column-alignment heuristic that detects "form-style" tables doesn't distinguish a real data table from a blank grid meant for students to fill in by hand — both are aligned columns of short cells. Rendering a totally empty grid as a full Markdown table is pure noise (dozens of `|     |     |     |` rows carrying no information) that can dominate a worksheet-heavy document's output. Fix: after building a table, if under 20% of its cells actually have content, skip the table framing and emit only the non-empty cell values as plain text (dropping empty rows entirely) instead — a real, denser table (or a grid where the fill pattern itself is the content, e.g. an X/O game board) stays well above that threshold and still renders as a proper table.
-- **Icon-font glyphs counted as "content."** Some PDFs use a Wingdings/Symbol-style icon font (checkboxes, bullets, decorative marks) whose glyphs are mapped into the Unicode Private Use Area (U+E000–U+F8FF) with no real meaning outside that specific font — extracted verbatim, they're unreadable codepoints that also happen to make an otherwise-blank table cell look "filled," which defeated the fix above until this was caught. These characters are now stripped from all extracted text (not just inside tables) since they're never meaningful once separated from their source font.
+- **Icon-font glyphs counted as "content."** Some PDFs use a Wingdings/Symbol-style icon font (checkboxes, bullets, decorative marks) whose glyphs are mapped into the Unicode Private Use Area (U+E000–U+F8FF) with no real meaning outside that specific font — extracted verbatim, they're unreadable codepoints that also happen to make an otherwise-blank table cell look "filled," which defeated the fix above until this was caught. These characters are now stripped from all extracted text (not just inside tables) since they're never meaningful once separated from their source font. The exception is the signs of formula fonts, next.
+
+**Signs of formula fonts.** `×`, `≤` or a tall bracket is often a private-use character of Symbol, or in MathMagic an ordinary one (`#` for `×`), so signs vanished from exercises or turned into others. `_SYMBOL_CODES` and `_MATHMAGIC_SIGNS` give the sign for a character of these fonts only. A tall bracket drawn from several pieces becomes one (`_join_bracket_pieces`). Word's italic letters (`𝑥`) become plain ones. `tests/exercise_lines_test.py`.
+
+When a font has no trace of its real letters, nothing can be restored. Angles show it: `∠/9:` is `∠ABC`. Two of these on a page raise a warning. One file in 1,573 sampled pages had it.
 
 ### Bordered tables (official/government-style documents)
 
@@ -243,12 +265,20 @@ A fraction drawn as number, rule, number was read as three lines (`1 1 1` / `= +
 A sum in columns becomes a table with one digit to a cell (`_lift_column_sums`). As lines of text it lost its columns, and in an exercise on finding the pupil's mistake (`733` set one column too far left) the column was the mistake. The columns run from left to right on a Hebrew page too, as numbers are read, and a sum inside a table's cell follows that table.
 
 - **What counts as one:** one operation sign, a rule about as wide as the numbers, two rows above the rule, and digits that share columns and follow one another without a gap, none of them under the sign. The first version asked for less. It was right on 71 sample documents, but on 641 pages of maths books 24 of its 29 finds were axes of graphs (`-2 0 2 4`) and addition or multiplication tables. The rule now finds the real ones there and none of those. 2,703 random pages from 895 maths files gave no false find either.
-- **Missing digits** are written `_`: an underscore, a square character, or an empty square drawn with borders. On squared paper every empty square would be a blank, but there the digits stand in squares too, and the grid is already a table that keeps the columns, so it is left alone.
+- **Missing digits** are written `_`: an underscore, a square character, or an empty square drawn with borders. On squared paper every empty square would be a blank, so there they are paper: the grid is taken away and the digits keep their columns. It had been left alone, as a table that keeps the columns, but the table did not survive and the exercise was lost with it.
 - **Long multiplication** is one table, with its second sign and rule.
 - **Long division** (`_lift_long_divisions`) is one table with a column for `:`, the quotient above and the steps below. It is recognised by its corner: a rule that ends where an upright begins, a dividend left of it and a divisor right of it. As a line of text `7152 : 6` had become the number 71526, with no warning, on 11 of 16 worksheets. It runs before the fractions are folded: a step's `4` over its rule with a `1` below is not 4/1. The numbers along the top of an open table make the same corner, but stand far apart.
 - **Centred numbers**, whose digits stand half a column apart, are put under one another by their units. A number that is off by exactly one column stays where it is: that cannot be told from a pupil's mistake.
 - **A sign drawn as a picture** is read from its pixels (`_sign_in_picture`): ink on the diagonals is `×`, on the axes `+`, one bar `−`. Anything else is not guessed.
 - **Two warnings.** `last_unaligned_sum_pages` names the pages where an exercise was seen but not laid out, such as a number wider than what was read. `last_possible_sum_pages` names those that may have an exercise without a rule or without a sign. The first version of the second was wrong on all five pages it named (a list of `+` and `−` numbers, a number line), so the numbers must now stand alone. On 2,554 pages from 895 maths files no table was false, and the one false warning is fixed.
+
+**Exercises along a line** (`tests/blank_boxes_test.py`, `tests/exercise_lines_test.py`). Of 95 exercises on new typeset pages only 14 came out right, because many small losses met in one line:
+
+- **Boxes to fill in** (`☐`) and the lines of a blank (`____`) are drawn, not typed. They are written only beside a number or a sign; the cells of a table, the sides of a drawing and an underlined word are left alone. A blank can also be the upper or lower number of a fraction, or a power (`2^☐`).
+- **Powers.** A small raised number beside a number, a letter or a closing bracket is `5²`. Not the number of a footnote on a word, `1st`, the dash of `- 127 -`, or the upper number of a fraction. On about 1,000 maths pages the powers found look right, and on 698 Hebrew pages there was no false one.
+- **Inside a Hebrew line** an exercise is shielded from the bidi algorithm, like one with fractions. Exercises beside each other follow from right to left, each with its item letter.
+- **Gaps.** The room around `=` is the same down a sheet of exercises and was taken for the space between columns. Signs are widened up to their numbers first, unless a ruled line stands between.
+- **Equations under each other in a cell** stay apart with `<br>`.
 
 On scanned pages `engine/ocr_sums.py` does the same from the picture. Indra returns lines, not the places of digits, and it never read a lone minus. So the digits, signs and rules are found in the picture, each digit of a line is matched with one shape, and the result goes to the functions above as if it were a PDF page: there is one rule for what an exercise is. The page is then read again without the exercises, and the tables are put back below the text they followed.
 
@@ -267,6 +297,8 @@ Word leaves a space in the paragraph's own size (18 points) after a line of 12 p
 ### False "missing text" alarms
 
 A false alarm here does harm: pages said to lack text are read again from their images, and correct sums were replaced with misread ones (`8÷0.5` became `8 + 0.5`) in 4 of 20 lesson plans. The missing words were artefacts of the second reading. `completeness.py` now compares a number and the Hebrew letters joined to it separately (`ל־50` is read as `50ל`), accepts two neighbouring pieces that together are a word of the result (`היק פי`), and treats a line on three pages, and on more than 60% of a short document, as a running header or footer. `tests/completeness_test.py` checks each one, and that numbers and words that are really gone are still reported.
+
+**Lost words that are not lost (2026-12-24).** Correcting exercises brought new false alarms, because the second reading keeps the faults: the angle sign of a formula font is the letter B there (`BCAB` for `∢CAB`), and a pointed first letter moves to the end (`רטטוש`). Both are now accepted. And a page said to lack text is swapped for its image only when the image gives more of the source's words (`_pages_ocr_completes`); otherwise it keeps the file's own text and the report still says what is missing. Together the two changes brought back 8 of the 9 exercises lost on three swapped pages.
 
 ### Multi-column layouts (magazines, guidebooks)
 
@@ -304,6 +336,7 @@ page's pieces are before they become Markdown:
   number plus a constant, at least four pages agreeing) are removed; the
   completeness check ignores them too. A short document keeps its label (the
   year in a margin is information).
+- **Watermarks.** Letters set at 25 to 85 degrees across the page came out inside the words they cross. `_lift_slanted_text` takes them off the page and writes the text once in the document. Fewer than eight letters are the labels of a drawing and stay.
 - **Callouts.** Tilted sticky notes (`_lift_tilted_notes`) and shaded boxes
   (`_lift_shaded_boxes`: a filled shape of 5-30% of the page with text set
   inside it, one or two per page) are taken off the page and written as their
@@ -376,6 +409,26 @@ This substantially grows the bundled runtime: PyTorch + `docling`'s own dependen
 **Whole books take over an hour.** Nearly all of the time is RapidOCR reading the pictures: on an illustrated 1,074-page mathematics book, about 4 seconds a page against 0.6 to 1.2 without it. It is worth it, because worked solutions there are pictures and would be lost. More threads do not make it faster. The fixed limit of 30 minutes stopped such a book every time, so the limit now grows with the number of pages.
 
 **Scope note**: this routing currently applies to `.pdf` files only — DOCX/PPTX/XLSX/etc. are unaffected and still go through `MarkItDown().convert()` exactly as before. Extending the same pattern to other formats is a reasonable follow-up if `docling`'s layout handling would help there too, but was out of scope here.
+
+### Presentations: text beside equations, and slides that are pictures
+
+Two faults found on 2026-12-24 in a sample of real teaching decks:
+
+- **Text beside an equation was lost.** PowerPoint stores a text box that holds an equation inside `mc:AlternateContent`: once as it is (`Choice`) and once as a picture for old readers (`Fallback`). python-pptx skips the wrapper, so one fraction cost the whole sentence, and a maths lesson lost 59% of its words. `unwrap_alternate_content` (`_pptx_converter.py`) puts the `Choice` in its place when all it needs is `a14` (equations), and the `Fallback` for anything else (ink, new chart types). Wrappers that do not hold a shape, such as slide transitions, are left alone. Equations are written as `$LaTeX$`, as in Word files. All 7,773 equations in the 84 decks checked convert with every digit in place.
+- **A deck of pictures looked like a finished conversion.** It gave image links and no warning. `engine/slide_pictures.py` draws each slide that has pictures and fewer than three words of its own into a PDF page, the offline OCR reads it, and the text goes under the picture of its slide. The slides are named in a warning. If they are more than half of the deck, the file goes to "Needs review": lettering inside a drawing comes out as nonsense words that no check can tell from text. A slide with text of its own is not read from its pictures.
+
+`completeness.py` joined the parts of an equation (1 over 10 was looked for as `110`) and the words on both sides of a line break, so correct Word files and decks were reported as missing text. Both are now read apart: of 185 Word files, 107 used to carry that warning and 35 did after it. Test: `tests/presentation_test.py`.
+
+### What the 35 Word files showed
+
+Each of the 35 was compared with its source. Nine had a real fault, and the rest were false alarms. None of the 185 carries the warning now.
+
+- **Text boxes in drawings were lost.** Mammoth reads only the `Fallback` of a drawing, and for a group of shapes that may be just a picture: a booklet lost the title on its cover. `_pre_process_text_boxes` (`pre_process.py`) copies the boxes into such a fallback, after the picture. A fallback with text of its own is left alone, or the text would come out twice.
+- **Signs in equations were lost.** Word can store a sign as `w:sym`, which the equation reader skipped: 8703÷1.77 came out as `87031.77`. `_pre_process_math_symbols` writes it as text; five files had such signs. The completeness check compares words, so it cannot see a lost sign by itself; it noticed only because two numbers were joined.
+- **Words were joined** where a line break stood at the edge of bold, underlined or linked text. The break was dropped with the spaces around it (`_keeping_blank`, `_markdownify.py`).
+- **False alarms** came from a LaTeX command beside a number (`5x\right`), a Greek letter or sign beside a word (`ΔDBM`), a link that starts inside a word, and a picture between letters. `completeness.py` applies the same rule to the source and to the result in each case. About 960 words were deleted from the results one at a time to see that the check had not gone blind: it notices as many as before.
+
+Tests: `tests/docx_text_boxes_test.py`, `tests/inline_space_test.py`, `tests/completeness_test.py`.
 
 
 ## Importing websites (the only network feature)
@@ -457,6 +510,8 @@ markitdown/
   engine/                        the conversion engine (Python)
     diagnostics.py                 local content-free problem log + `summary` CLI
     web_import.py                  CLI: `python web_import.py --out DIR ...` -> JSON report; website/sitemap -> .md files
+    ocr_exercises.py               exercises of scanned pages, from the shapes of their signs
+    picture_text.py                finds text that stands inside the pictures of a page
     progress.py                    progress lines for the app: plan of steps, share done, time left
     convert_driver.py              CLI: `python convert_driver.py <path>` -> JSON {markdown, warnings, needs_confirmation};
                                    routes PDFs between markitdown and docling, then validates the result
@@ -467,7 +522,10 @@ markitdown/
     build_python_runtime.sh        downloads/caches the standalone Python + installs markitdown + docling, pre-downloads docling's models
   tests/
     regression_test.py             the real-document regression suite
+    exercise_benchmark.py          share of exercises that come out whole, on transcribed pages (gitignored)
     regression_fixtures/           (gitignored) personal PDFs the suite runs against
+  docs/
+    page-types.md                  catalogue of page types, their conversion and their faults
   design/                        design reference (Claude Design export): HTML, zip, and the extracted folder
   build/                         (gitignored) release binary, python-runtime, hf-cache (docling models), MarkItDown.app
 ```
@@ -486,7 +544,18 @@ markitdown/
   - A second try without the bar. Printed close to a number, the bar gets into its crop and the number is not read: `63 × 1½` was missing from a booklet (its page was named in the warning). Numbers that fail are read again with the bars painted over. On 371 scanned pages that gave 687 of 758 fractions instead of 671; the 16 new ones match the images and none was lost. Painting the bars over for every number lost 6.
   - The upper number is looked for by its digits near the bar, not by place alone: places are off by up to half a digit, and `3 1/6` became `1/6 1`.
   - `1. 1/6 of` on a Hebrew line came out as `1/6.1`, because turning the line around keeps neighbouring digits in order. `_number_first` puts the exercise number back in front.
-  - Pages where a fraction is not certain are named in a warning: a number Indra is unsure of, an empty box for a number, or a mark it left out in between (`3 × 1/7` without its sign is another number). More than 5% of the pages sends the file to `.needsReview`. Other damage to an equation is left as it is. The numbers must stand alone, or a dash in running text counts. Known false alarm: an upright footer on a page whose content is printed sideways.
+  - Pages where a fraction is not certain are named in a warning: a number Indra is unsure of, an empty box for a number, or a mark it left out in between (`3 × 1/7` without its sign is another number). More than 5% of the pages sends the file to `.needsReview`. The numbers must stand alone, or a dash in running text counts. Known false alarm: an upright footer on a page whose content is printed sideways.
+- **Exercises** (`engine/ocr_exercises.py`). Indra reads a line as Hebrew text and turned `6 + 8 : 2 × 3` into `2 x 3: +`, with high confidence. So the signs are found on the page image by their shapes, each number is cut out and read alone, and the row is put together from left to right. On the copy of the page that Indra reads, the exercise is gone and a mark stands in its place, which becomes the exercise again after the layout. What it took:
+  - Every page is read at three levels of ink, a very pale print at four. Two levels must agree; otherwise the page is named in a warning.
+  - An exercise found only in part is left to Indra's own reading and is news.
+  - When both sides hold only numbers they are worked out. A blurred minus is as thick as a blurred `=`: if `5 = 4 = 1` becomes true with a minus, the minus is written; if nothing makes it true, the page is named. A mistake printed on purpose keeps its text and costs a warning.
+  - The same sum also chooses between readings: one that is not true gives way to one at another level of ink that is.
+  - `1-599-501-100` is a telephone number, `16:00-17:00` is the time of day, and a thick mark after a number in a sentence is a Hebrew hyphen.
+  - An exercise that the layout dropped is added at the end of its page. It must not vanish.
+  - The numbers of a list of data (`10 , 5 , 12`) are read again one by one (`_mend_lists`): with a space before each comma Indra drops most of them. A list that cannot be read names its page.
+  - An alef has the strokes of a `×`. Each one had the words beside it read as numbers, which made a book of prose 14 times slower. A `×` looks the same from both sides; a mark that does not is a sign only when it stands free of its neighbours (`_sign_of`). A page where two levels of ink show nothing like an exercise is not read at the others.
+  - Cost, at four threads: a page of the workbook takes 0.52 seconds instead of 0.42, a page of prose 0.87 instead of 0.16.
+  - The page is turned the way its exercises can be read: on a page of handwriting they may be all that is sure.
 - **Tables.** Indra writes HTML tables; they are converted to the pipe tables the rest of the app produces, and tables whose cells are all empty (ruled frames in decorative layouts) are dropped.
 - **Page checks** (`engine/ocr_pages.py`, in the OCR worker). Indra gives every line a confidence, which its Markdown drops. A page of low mean confidence is read again at the other rotations and the clearest reading is kept: in a 166-page schoolbook an upright form had been turned by 180 degrees and came out as Latin gibberish, and an article printed sideways under an upright title was lost. On a turned page the upright lines are kept above the article. A "table" whose lines form equal, full columns of prose is written as newspaper columns, one after another; lines read across a gutter are cut there and read again. Pages that stay unreadable are named in a warning, and more than 5% of them sends the file to `.needsReview`.
 - **Ruled tables** (`engine/ocr_tables.py`, in the OCR worker). Indra makes a table row of every line of text, so a cell of twenty lines became twenty rows with one filled cell. The rules drawn on the page are found in its image, and each line goes into the closed cell it stands in. A table without closed cells, or with a rule too faint to be found, keeps Indra's reading. A table drawn inside a cell is written below the outer one, and the cell names it (`[טבלה פנימית 1]`, or `[Inner table 1]`): a pipe table cannot hold another. On a 130-page assessment booklet the nearly empty rows fell from 768 to 4.
